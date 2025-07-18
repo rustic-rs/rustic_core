@@ -30,10 +30,36 @@ harness = true
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-default = ["opendal", "rest", "rclone", "tls-rustls"]
+default = ["opendal-all", "rest", "rclone", "tls-rustls"]
 cli = ["merge", "clap"]
 merge = ["dep:conflate"]
 clap = ["dep:clap"]
+# rest = ["dep:reqwest", "dep:backon"]
+# rclone = ["rest", "dep:rand", "dep:semver"]
+# opendal services
+opendal-all = [
+  "azblob",
+  "azdls",
+  "azfile",
+  "b2",
+  "cos",
+  "dropbox",
+  "ftp",
+  "fs",
+  "gcs",
+  "gdrive",
+  "ghac",
+  "http",
+  "ipmfs",
+  "obs",
+  "oss",
+  "onedrive",
+  "s3",
+  "swift",
+  "webdav",
+  "webhdfs",
+  "yandex-disk",
+]
 opendal = [
   "reqwest",
   "dep:opendal",
@@ -41,7 +67,6 @@ opendal = [
   "dep:rayon",
   "dep:tokio",
   "dep:typed-path",
-  "tokio/rt-multi-thread",
 ]
 reqwest = ["dep:reqwest"]
 rest = [
@@ -71,6 +96,29 @@ tls-native = [
 # OpenSSL headers, so this keeps those jobs buildable; normal users should
 # prefer plain `tls-native` (system OpenSSL).
 tls-native-vendored = ["tls-native", "reqwest/native-tls-vendored"]
+azblob = ["opendal", "opendal?/services-azblob"]
+azdls = ["opendal", "opendal?/services-azdls"]
+azfile = ["opendal", "opendal?/services-azfile"]
+b2 = ["opendal", "opendal?/services-b2"]
+cos = ["opendal", "opendal?/services-cos"]
+dropbox = ["opendal", "opendal?/services-dropbox"]
+fs = ["opendal", "opendal?/services-fs"]
+ftp = ["opendal", "opendal?/services-ftp"]
+gcs = ["opendal", "opendal?/services-gcs"]
+gdrive = ["opendal", "opendal?/services-gdrive"]
+ghac = ["opendal", "opendal?/services-ghac"]
+http = ["opendal", "opendal?/services-http"]
+ipmfs = ["opendal", "opendal?/services-ipmfs"]
+memory = ["opendal", "opendal?/services-memory"]
+obs = ["opendal", "opendal?/services-obs"]
+onedrive = ["opendal", "opendal?/services-onedrive"]
+oss = ["opendal", "opendal?/services-oss"]
+s3 = ["opendal", "opendal?/services-s3"]
+sftp = ["opendal", "opendal?/services-sftp"]
+swift = ["opendal", "opendal?/services-swift"]
+webdav = ["opendal", "opendal?/services-webdav"]
+webhdfs = ["opendal", "opendal?/services-webhdfs"]
+yandex-disk = ["opendal", "opendal?/services-yandex-disk"]
 
 [dependencies]
 # core
