@@ -9,12 +9,12 @@ use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
+    num::NonZero,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use itertools::Itertools;
-use rayon::ThreadPoolBuilder;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::{
@@ -25,13 +25,14 @@ use crate::{
         node::{Node, NodeType},
     },
     blob::{BlobLocation, BlobLocations},
+    concurrency::ConcurrencyClass,
     error::{ErrorKind, RusticError, RusticResult},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
 
 pub(crate) mod constants {
-    /// The maximum number of reader threads to use for restoring.
+    /// The maximum number of reader threads to use for restoring if read concurrency is unlimited
     pub(crate) const MAX_READER_THREADS_NUM: usize = 20;
 }
 
@@ -611,20 +612,6 @@ fn restore_contents<S: Open>(
         .coalesce(PackInfo::coalesce)
         .collect();
 
-    let threads = constants::MAX_READER_THREADS_NUM;
-
-    let pool = ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::Internal,
-                "Failed to create the thread pool with `{num_threads}` threads. Please try again.",
-                err,
-            )
-            .attach_context("num_threads", threads.to_string())
-        })?;
-
     // the first error of the restore tasks; once it is set, the remaining tasks are skipped
     let result = Mutex::new(Ok(()));
     let failed = || result.lock().unwrap().is_err();
@@ -635,7 +622,15 @@ fn restore_contents<S: Open>(
         }
     };
 
-    pool.in_place_scope(|s| {
+    // Read Concurrency: Fall back to older default if unlimited
+    repo.concurrency().pool(
+        "restore_contents",
+        repo.concurrency().limit(
+            ConcurrencyClass::Read
+        ).or(
+            NonZero::new(constants::MAX_READER_THREADS_NUM)
+        )
+    ).in_place_scope(|s| {
         for PackInfo {
             pack_id,
             from_file,
