@@ -16,6 +16,7 @@ use crate::{
         packer::{PackSizer, Packer, PackerStats},
     },
     chunker::{ChunkIter, chunk_len_zeroes},
+    concurrency::{ConcurrencyClass, ConcurrentIteratorExt},
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     index::{ReadGlobalIndex, indexer::SharedIndexer},
@@ -37,6 +38,7 @@ pub(crate) struct FileArchiver<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> 
     config: ConfigFile,
     /// Length and id of the chunks the chunker cuts from a run of zeros.
     zero_chunk: (usize, DataId),
+    be: BE,
 }
 
 impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
@@ -66,7 +68,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
     ) -> RusticResult<Self> {
         let pack_sizer =
             PackSizer::from_config(config, BlobType::Data, index.total_size(BlobType::Data));
-        let data_packer = Packer::new(be, BlobType::Data, indexer, pack_sizer)?;
+        let data_packer = Packer::new(be.clone(), BlobType::Data, indexer, pack_sizer)?;
 
         let chunk_len_zeroes = chunk_len_zeroes(config);
         let zero_chunk = (
@@ -79,6 +81,7 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             data_packer,
             config: config.clone(),
             zero_chunk,
+            be: be,
         })
     }
 
@@ -150,11 +153,20 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
         node: Node,
         p: &Progress,
     ) -> RusticResult<(Node, u64)> {
-        let chunks: Vec<_> = ChunkIter::from_config(
-            &self.config,
-            r,
-            usize::try_from(node.meta.size).unwrap_or(usize::MAX),
-        )?
+        let chunks: Vec<_> = {
+            // CPU Concurrency: Rabin64 creation within Chunker
+            let _guard = self.be.concurrency().acquire(ConcurrencyClass::Cpu);
+            ChunkIter::from_config(
+                &self.config,
+                r,
+                usize::try_from(node.meta.size).unwrap_or(usize::MAX),
+            )
+        }?
+        .concurrent_iter(
+            // CPU Concurrency: chunk generation/iteration
+            self.be.concurrency(),
+            ConcurrencyClass::Cpu,
+        )
         .map(|chunk| {
             let chunk = chunk?;
             // Checking for zeros is much faster than hashing, which speeds up sparse files and
@@ -162,6 +174,8 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
             let id = if chunk.len() == self.zero_chunk.0 && is_zero(&chunk) {
                 self.zero_chunk.1
             } else {
+                // CPU Concurrency: hashing
+                let _guard = self.be.concurrency().acquire(ConcurrencyClass::Cpu);
                 DataId::from(hash(&chunk))
             };
             let size = chunk.len() as u64;
