@@ -58,6 +58,7 @@ impl EntriesVariants {
     }
 
     fn sort_by_id(&mut self) {
+        // TODO Concurrency: Not covered locally.  Depends on caller or global pool.
         match self {
             Self::None => {}
             Self::Ids(ids) => ids.par_sort_unstable(),
@@ -120,6 +121,7 @@ impl TypeIndex {
         mut entries: EntriesVariants,
         tpe: BlobType,
     ) -> PackIndexIterator {
+        // TODO Concurrency: Not covered locally.  Depends on caller or global pool.
         // sort entries by pack
         if let EntriesVariants::FullEntries(entries) = &mut entries {
             entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
