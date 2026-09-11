@@ -1213,7 +1213,8 @@ mod tests {
         use super::*;
         use crate::{
             Id,
-            backend::{ReadBackend, WriteBackend, decrypt::DecryptBackend},
+            backend::{ReadBackend, WriteBackend, concurrent::ConcurrentBackend, decrypt::DecryptBackend},
+            concurrency::ConcurrencyManager,
             crypto::{aespoly1305::Key, hasher::hash},
             index::indexer::Indexer,
         };
@@ -1225,6 +1226,7 @@ mod tests {
             fail_first_pack: bool,
             pack_writes_started: AtomicUsize,
             pack_writes_done: AtomicUsize,
+            concurrency: ConcurrencyManager,
         }
 
         impl ReadBackend for SlowPackBackend {
@@ -1281,6 +1283,12 @@ mod tests {
 
             fn remove(&self, _tpe: FileType, _id: &Id, _cacheable: bool) -> RusticResult<()> {
                 Ok(())
+            }
+        }
+
+        impl ConcurrentBackend for SlowPackBackend {
+            fn concurrency(&self) -> &ConcurrencyManager {
+                &self.concurrency
             }
         }
 
