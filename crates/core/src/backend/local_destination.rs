@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
+#[allow(deprecated)] // is deprecated, but std::fs::set_times_nofollow needs MSRV 1.99.0
 use filetime::{FileTime, set_symlink_file_times};
 #[cfg(not(windows))]
 use log::warn;
@@ -116,6 +117,8 @@ pub enum LocalDestinationErrorKind {
     FileRemovalFailed(std::io::Error),
     /// setting time metadata failed: `{0:?}`
     SettingTimeMetadataFailed(std::io::Error),
+    /// converting time  failed: `{0:?}`
+    ConvertTimeFailed(jiff::Error),
     /// opening file failed: `{0:?}`
     OpeningFileFailed(std::io::Error),
     /// setting file length failed: `{0:?}`
@@ -319,10 +322,20 @@ impl LocalDestination {
         let filename = self.path(item)?;
         if let Some(mtime) = meta.mtime {
             let atime = meta.atime.unwrap_or(mtime);
+            #[allow(deprecated)]
+            // is deprecated, but std::fs::set_times_nofollow needs MSRV 1.99.0
             set_symlink_file_times(
                 filename,
-                FileTime::from_system_time(atime.into()),
-                FileTime::from_system_time(mtime.into()),
+                FileTime::from_system_time(
+                    atime
+                        .try_into()
+                        .map_err(LocalDestinationErrorKind::ConvertTimeFailed)?,
+                ),
+                FileTime::from_system_time(
+                    mtime
+                        .try_into()
+                        .map_err(LocalDestinationErrorKind::ConvertTimeFailed)?,
+                ),
             )
             .map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
         }

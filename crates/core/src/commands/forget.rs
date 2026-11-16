@@ -1,7 +1,7 @@
 //! `forget` subcommand
 
 use derive_setters::Setters;
-use jiff::{Span, Zoned};
+use jiff::{Span, ZonedDateTime};
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -57,7 +57,7 @@ impl ForgetGroups {
     pub fn from_grouped_snapshots_with_retention(
         g: Grouped<SnapshotFile>,
         keep: &KeepOptions,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Self> {
         let groups = g
             .groups
@@ -80,7 +80,7 @@ impl ForgetGroups {
     /// * `g` - The grouped snapshots.
     /// * `now` - Time to be used to evaluate the delete option; typically now
     #[must_use]
-    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &Zoned) -> Self {
+    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &ZonedDateTime) -> Self {
         let snapshots = snapshots
             .into_iter()
             .map(|sn| {
@@ -440,7 +440,7 @@ impl KeepOptions {
         sn: &SnapshotFile,
         last: Option<&SnapshotFile>,
         has_next: bool,
-        latest_time: &Zoned,
+        latest_time: &ZonedDateTime,
     ) -> Vec<&str> {
         type MatchParameters<'a> = (
             CheckFunction,
@@ -570,7 +570,7 @@ impl KeepOptions {
     pub fn apply(
         &self,
         mut snapshots: Vec<SnapshotFile>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Vec<ForgetSnapshot>> {
         if !self.is_valid() {
             return Err(RusticError::new(
@@ -638,8 +638,8 @@ mod tests {
     struct ForgetResult(Vec<(Timestamp, bool, Vec<String>)>);
 
     // helper for parsing times
-    fn parse_time(time: &str) -> Result<Zoned> {
-        Ok(DateTime::from_str(time)?.to_zoned(TimeZone::UTC)?)
+    fn parse_time(time: &str) -> Result<ZonedDateTime> {
+        Ok(DateTime::from_str(time)?.to_zoned_datetime(TimeZone::UTC)?)
     }
 
     #[fixture]
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn apply_empty_snapshots() -> Result<()> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let options = KeepOptions::default().keep_last(10);
         let result = options.apply(vec![], &now)?;
         assert_eq!(result, []);
@@ -869,7 +869,7 @@ mod tests {
     #[rstest]
     #[case(KeepOptions::default())]
     fn test_apply_fails(#[case] options: KeepOptions, test_snapshots: Vec<SnapshotFile>) {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let result = options.apply(test_snapshots, &now);
         assert!(result.is_err());
     }

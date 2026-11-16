@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use cached::macros::cached;
 use derive_setters::Setters;
-use jiff::{Span, Zoned};
+use jiff::{Span, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as};
 
@@ -28,7 +28,7 @@ pub struct SnapshotModification {
     #[cfg_attr(feature = "clap", clap(long, value_parser = crate::repofile::RusticTime::parse_system))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
     #[serde_as(as = "Option<RusticTime>")]
-    pub set_time: Option<Zoned>,
+    pub set_time: Option<ZonedDateTime>,
 
     /// Set the host name
     #[cfg_attr(feature = "clap", clap(long, value_name = "NAME"))]
@@ -107,7 +107,7 @@ impl SnapshotModification {
         ) {
             (true, _, _) => Some(DeleteOption::NotSet),
             (_, true, _) => Some(DeleteOption::Never),
-            (_, _, Some(d)) => Some(DeleteOption::After(Zoned::now() + d)),
+            (_, _, Some(d)) => Some(DeleteOption::After(ZonedDateTime::now() + d)),
             (false, false, None) => None,
         };
 

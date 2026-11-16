@@ -16,7 +16,7 @@ use derive_setters::Setters;
 use dunce::canonicalize;
 use gethostname::gethostname;
 use itertools::Itertools;
-use jiff::{Span, Unit, Zoned};
+use jiff::{Span, Unit, ZonedDateTime};
 use log::{info, warn};
 use path_dedot::ParseDot;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ pub struct SnapshotOptions {
     #[cfg_attr(feature = "clap", clap(long,value_parser = RusticTime::parse_system))]
     #[serde_as(as = "Option<RusticTime>")]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
-    pub time: Option<Zoned>,
+    pub time: Option<ZonedDateTime>,
 
     /// Mark snapshot as uneraseable
     #[cfg_attr(feature = "clap", clap(long, conflicts_with = "delete_after"))]
@@ -236,11 +236,11 @@ pub struct SnapshotSummary {
     ///
     /// This may differ from the snapshot `time`.
     #[serde_as(as = "RusticTime")]
-    pub backup_start: Zoned,
+    pub backup_start: ZonedDateTime,
 
     /// The time that the backup has been finished.
     #[serde_as(as = "RusticTime")]
-    pub backup_end: Zoned,
+    pub backup_end: ZonedDateTime,
 
     /// Total duration of the backup in seconds, i.e. the time between `backup_start` and `backup_end`
     pub backup_duration: f64,
@@ -283,8 +283,8 @@ impl Default for SnapshotSummary {
             data_added_trees: Default::default(),
             data_added_trees_packed: Default::default(),
             command: String::default(),
-            backup_start: Zoned::now(),
-            backup_end: Zoned::now(),
+            backup_start: ZonedDateTime::now(),
+            backup_end: ZonedDateTime::now(),
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
@@ -302,8 +302,8 @@ impl SnapshotSummary {
     /// # Errors
     ///
     /// * If the time is not in the range of `Local::now()`
-    pub(crate) fn finalize(&mut self, snap_time: &Zoned) {
-        let end_time = Zoned::now();
+    pub(crate) fn finalize(&mut self, snap_time: &ZonedDateTime) {
+        let end_time = ZonedDateTime::now();
         self.backup_duration = end_time
             .since(&self.backup_start)
             .and_then(|span| span.total(Unit::Second))
@@ -327,7 +327,7 @@ pub enum DeleteOption {
     /// This snapshot should be never deleted (remove-protection).
     Never,
     /// Remove this snapshot after the given timestamp, but prevent removing it before.
-    After(Zoned),
+    After(ZonedDateTime),
 }
 
 impl DeleteOption {
@@ -353,7 +353,7 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
     #[serde_as(as = "RusticTime")]
-    pub time: Zoned,
+    pub time: ZonedDateTime,
 
     /// Program identifier and its version that have been used to create this snapshot.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -417,7 +417,7 @@ pub struct SnapshotFile {
 impl Default for SnapshotFile {
     fn default() -> Self {
         Self {
-            time: Zoned::now(),
+            time: ZonedDateTime::now(),
             program_version: {
                 let project_version =
                     option_env!("PROJECT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
@@ -567,7 +567,7 @@ impl SnapshotFile {
                 .to_string()
         };
 
-        let time = opts.time.clone().unwrap_or_else(Zoned::now);
+        let time = opts.time.clone().unwrap_or_else(ZonedDateTime::now);
 
         let delete = match (opts.delete_never, opts.delete_after) {
             (true, _) => DeleteOption::Never,
@@ -977,7 +977,7 @@ impl SnapshotFile {
     ///
     /// * `now` - The current time
     #[must_use]
-    pub fn must_delete(&self, now: &Zoned) -> bool {
+    pub fn must_delete(&self, now: &ZonedDateTime) -> bool {
         matches!(&self.delete, DeleteOption::After(time) if time < now)
     }
 
@@ -987,7 +987,7 @@ impl SnapshotFile {
     ///
     /// * `now` - The current time
     #[must_use]
-    pub fn must_keep(&self, now: &Zoned) -> bool {
+    pub fn must_keep(&self, now: &ZonedDateTime) -> bool {
         match &self.delete {
             DeleteOption::Never => true,
             DeleteOption::After(time) if time >= now => true,
@@ -1392,7 +1392,7 @@ mod tests {
     }
 
     fn fake_snapshot_file_with_id_time(
-        id_time_vec: Vec<(Id, Zoned)>,
+        id_time_vec: Vec<(Id, ZonedDateTime)>,
         key: &Key,
     ) -> HashMap<Id, Bytes> {
         let mut res = HashMap::new();
@@ -1427,20 +1427,20 @@ mod tests {
                     id1,
                     Timestamp::from_second(1_752_483_600)
                         .unwrap()
-                        .to_zoned(TimeZone::UTC),
+                        .to_zoned_datetime(TimeZone::UTC),
                 ),
                 (
                     id2,
                     Timestamp::from_second(1_752_483_700)
                         .unwrap()
-                        .to_zoned(TimeZone::UTC),
+                        .to_zoned_datetime(TimeZone::UTC),
                 ),
                 // this is the latest
                 (
                     id3,
                     Timestamp::from_second(1_752_483_800)
                         .unwrap()
-                        .to_zoned(TimeZone::UTC),
+                        .to_zoned_datetime(TimeZone::UTC),
                 ),
             ],
             &key,
