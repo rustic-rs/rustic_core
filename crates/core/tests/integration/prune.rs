@@ -1,17 +1,21 @@
 use std::{collections::BTreeSet, sync::Arc};
+use std::{fs, path::PathBuf};
 
 use anyhow::Result;
 use bytesize::ByteSize;
 use jiff::Span;
 use rstest::rstest;
 
+use rustic_core::repofile::MasterKey;
 use rustic_core::{
     BackupOptions, CheckOptions, ConfigOptions, Credentials, FileType, Id, KeyOptions, LimitOption,
     PathList, PruneOptions, ReadBackend, RepairIndexOptions, Repository, RepositoryBackends,
     RepositoryOptions, WriteBackend,
-    repofile::{Chunker, MasterKey, SnapshotFile},
+    repofile::{Chunker, SnapshotFile},
 };
+use rustic_core::{LocalDestination, LsOptions, RestoreOptions};
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+use tempfile::tempdir;
 
 use super::{RepoOpen, TestSource, set_up_repo, tar_gz_testdata};
 
@@ -297,9 +301,9 @@ fn test_prune_parallel_and_backup(
 /// Write `count` small files with unique content: each becomes its own data blob,
 /// so the backup gives many blobs in few packs.
 fn write_unique_files(dir: &std::path::Path, tag: &str, count: usize) -> Result<()> {
-    std::fs::create_dir_all(dir)?;
+    fs::create_dir_all(dir)?;
     for i in 0..count {
-        std::fs::write(dir.join(format!("{i:05}")), format!("{tag} {i}\n"))?;
+        fs::write(dir.join(format!("{i:05}")), format!("{tag} {i}\n"))?;
     }
     Ok(())
 }
@@ -313,7 +317,7 @@ fn test_prune_does_not_rewrite_full_index_files() -> Result<()> {
         &KeyOptions::default(),
         &ConfigOptions::default(),
     )?;
-    let source = tempfile::tempdir()?;
+    let source = tempdir()?;
     let opts = BackupOptions::default();
 
     // two backups -> two index files, each with more than 10,000 blobs but far fewer than 10,000 packs
@@ -384,5 +388,48 @@ fn test_prune_does_not_rewrite_full_index_files() -> Result<()> {
 
     repo.check(CheckOptions::default().read_data(true))?
         .is_ok()?;
+    Ok(())
+}
+
+#[rstest]
+fn test_restore_snapshot_reusing_blobs_of_packs_marked_in_parallel(
+    tar_gz_testdata: Result<TestSource>,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let (source, repo) = (tar_gz_testdata?, set_up_repo?.to_indexed_ids()?);
+    let opts = BackupOptions::default();
+    let prune_opts = PruneOptions::default().max_unused(LimitOption::Percentage(0));
+
+    let paths = PathList::from_iter(Some(source.0.path().join("0/0/9")));
+    let snapshot1 = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    repo.delete_snapshots(&[snapshot1.id])?;
+    let plan = repo.prune_plan(&prune_opts)?;
+
+    let repo = repo.to_indexed_ids()?;
+    let paths = PathList::from_iter(Some(source.0.path().join("0/0/9/3")));
+    let opts_with_fixed_path = opts.as_path(PathBuf::from("file"));
+    let _ = repo.backup(&opts_with_fixed_path, &paths, SnapshotFile::default())?;
+    let repo = repo.drop_index();
+    repo.prune(&prune_opts, plan)?;
+
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_snapshot_path("latest:3", |_| true)?;
+    let ls = repo.ls(&node, &LsOptions::default())?;
+    assert!(!node.is_dir());
+    let restore_dir = tempdir()?;
+    let restored = restore_dir.path().join("restored");
+    let dest = LocalDestination::new(
+        restored.to_str().expect("restore path is valid utf-8"),
+        true,
+        true,
+    )?;
+    let restore_opts = RestoreOptions::default();
+    let plan = repo.prepare_restore(&restore_opts, ls.clone(), &dest, false)?;
+    repo.restore(plan, &restore_opts, ls, &dest)?;
+
+    assert_eq!(
+        fs::read(restored)?,
+        fs::read(source.0.path().join("0/0/9/3"))?
+    );
     Ok(())
 }
