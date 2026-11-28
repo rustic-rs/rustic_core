@@ -45,7 +45,7 @@ pub enum SnapshotFileErrorKind {
     /// value `{0:?}` not allowed
     ValueNotAllowed(String),
     /// removing dots from paths failed: `{0:?}`
-    RemovingDotsFromPathFailed(std::io::Error),
+    RemovingDotsFromPathFailed(#[source] std::io::Error),
     /// canonicalizing path `{0:?}` failed: `{1:?}`
     CanonicalizingPathFailed(PathBuf, std::io::Error),
 }
