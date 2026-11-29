@@ -881,7 +881,7 @@ pub enum CheckError {
         offset: u32,
         expected: u32,
     },
-    /// pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
+    /// pack {id} not referenced in index. Don't wory, this can be a parallel backup job. Will be automatically repaired by 'prune'.
     PackNotReferenced { id: Id },
     /// hot pack {id} not referenced in index. Can be a parallel backup job. To repair: 'rustic repair index'.
     HotPackNotReferenced { id: PackId },
