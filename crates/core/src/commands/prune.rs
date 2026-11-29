@@ -1111,13 +1111,7 @@ pub(crate) fn prune_repository<S: Open>(
             be.delete_list(true, existing_packs.iter(), p)?;
         } else {
             let p = repo.progress_counter("marking unneeded unindexed pack files for deletion...");
-            p.set_length(
-                prune_plan
-                    .existing_packs
-                    .len()
-                    .try_into()
-                    .unwrap_or_default(),
-            );
+            p.set_length(prune_plan.existing_packs.len());
             for (id, size) in prune_plan.existing_packs {
                 let pack = IndexPack {
                     id,
@@ -1168,7 +1162,7 @@ pub(crate) fn prune_repository<S: Open>(
 
     // process packs and write new index files
     let p = repo.progress_counter("rebuilding index...");
-    p.set_length(u64::try_from(prune_plan.index_files.len()).unwrap_or_default());
+    p.set_length(prune_plan.index_files.len());
     for mut pack in prune_plan.index_packs {
         // for instant_delete we choose according ToDos
         let pack_to_do = pack.todo_with_instant_delete(opts.instant_delete);
