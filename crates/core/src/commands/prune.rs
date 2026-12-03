@@ -44,7 +44,8 @@ use crate::{
 };
 
 pub(super) mod constants {
-    /// Minimum size of an index file to be considered for pruning
+    /// Index files with fewer blobs than this are rebuilt (merged) during prune.
+    /// Must stay below the indexer's blob limit per index file, else every rebuilt file is "too small" again.
     pub(super) const MIN_INDEX_LEN: usize = 10_000;
 }
 
@@ -368,7 +369,7 @@ struct PruneIndex {
     id: IndexId,
     /// Whether the index file was modified
     modified: bool,
-    // The number of packs in the index file
+    // The number of blobs in the index file
     len: usize,
 }
 
@@ -576,12 +577,11 @@ impl PrunePlan {
             .into_iter()
             .enumerate()
             .map(|(index_num, (id, index))| {
-                let len = index.len();
-                index_packs.extend(
-                    index
-                        .all_packs()
-                        .map(|p| PrunePack::from_index_pack(p, index_num)),
-                );
+                let mut len = 0;
+                index_packs.extend(index.all_packs().map(|p| {
+                    len += p.blobs.len();
+                    PrunePack::from_index_pack(p, index_num)
+                }));
 
                 PruneIndex {
                     id,
@@ -606,7 +606,7 @@ impl PrunePlan {
         index_packs.dedup_by(|x, p| {
             if x.id == p.id {
                 index_files[x.index_num].modified = true;
-                index_files[x.index_num].len -= 1;
+                index_files[x.index_num].len -= x.blobs.len();
                 true
             } else {
                 false
@@ -1031,15 +1031,17 @@ impl PrunePlan {
         }
 
         // also process index files which are too small (i.e. rebuild them) - but don't do this if we have only a single too-small index file
-        let mut any_must_modify = false;
-        for index in &mut self.index_files {
-            any_must_modify |= index.modified;
-            index.modified |= index.len < constants::MIN_INDEX_LEN;
-        }
-        if !any_must_modify && self.index_files.len() == 1 {
-            // only one index file to process but only because it is too small => we do nothing here
-            self.index_files.clear();
-            self.index_packs.clear();
+        // and nothing else to modify: rebuilding it alone would just write the same small index file again.
+        let any_must_modify = self.index_files.iter().any(|index| index.modified);
+        let too_small = self
+            .index_files
+            .iter()
+            .filter(|index| index.len < constants::MIN_INDEX_LEN)
+            .count();
+        if any_must_modify || too_small > 1 {
+            for index in &mut self.index_files {
+                index.modified |= index.len < constants::MIN_INDEX_LEN;
+            }
         }
 
         // only keep packs for index_files which will be modified
