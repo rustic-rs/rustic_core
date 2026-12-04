@@ -293,3 +293,96 @@ fn test_prune_parallel_and_backup(
     dbg!(repo.check(check_opts))?.is_ok()?;
     Ok(())
 }
+
+/// Write `count` small files with unique content: each becomes its own data blob,
+/// so the backup gives many blobs in few packs.
+fn write_unique_files(dir: &std::path::Path, tag: &str, count: usize) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for i in 0..count {
+        std::fs::write(dir.join(format!("{i:05}")), format!("{tag} {i}\n"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn test_prune_does_not_rewrite_full_index_files() -> Result<()> {
+    let be = Arc::new(InMemoryBackend::new());
+    let backends = RepositoryBackends::new(be.clone(), None);
+    let mut repo = Repository::new(&RepositoryOptions::default(), &backends)?.init(
+        &Credentials::Masterkey(MasterKey::new()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    let source = tempfile::tempdir()?;
+    let opts = BackupOptions::default();
+
+    // two backups -> two index files, each with more than 10,000 blobs but far fewer than 10,000 packs
+    for tag in ["a", "b"] {
+        let dir = source.path().join(tag);
+        write_unique_files(&dir, tag, 10_500)?;
+        let indexed = repo.to_indexed_ids()?;
+        let _ = indexed.backup(
+            &opts,
+            &PathList::from_iter(Some(dir)),
+            SnapshotFile::default(),
+        )?;
+        repo = indexed.drop_index();
+    }
+    let before = ids_of(&be, FileType::Index)?;
+    assert_eq!(before.len(), 2);
+
+    // nothing to delete or repack: prune must not rewrite index files that are not small
+    let prune_opts = PruneOptions::default();
+    let plan = repo.prune_plan(&prune_opts)?;
+    assert_eq!(plan.stats.index_files_rebuild, 0);
+    repo.prune(&prune_opts, plan)?;
+    assert_eq!(ids_of(&be, FileType::Index)?, before);
+
+    // an unindexed pack beside them: prune still marks it (no index file to rewrite) and a later prune removes it
+    let packs_before = ids_of(&be, FileType::Pack)?;
+    let dir = source.path().join("x");
+    write_unique_files(&dir, "x", 10)?;
+    let indexed = repo.to_indexed_ids()?;
+    let snap = indexed.backup(
+        &opts,
+        &PathList::from_iter(Some(dir)),
+        SnapshotFile::default(),
+    )?;
+    repo = indexed.drop_index();
+    repo.delete_snapshots(&[snap.id])?;
+    for id in ids_of(&be, FileType::Index)?.difference(&before) {
+        be.remove(FileType::Index, id, false)?;
+    }
+    assert_ne!(ids_of(&be, FileType::Pack)?, packs_before);
+    let plan = repo.prune_plan(&prune_opts)?;
+    repo.prune(&prune_opts, plan)?;
+    let delete_now = PruneOptions::default().keep_marked(Span::default());
+    let plan = repo.prune_plan(&delete_now)?;
+    repo.prune(&delete_now, plan)?;
+    assert_eq!(ids_of(&be, FileType::Pack)?, packs_before);
+    assert_eq!(ids_of(&be, FileType::Index)?, before);
+
+    // two small index files are still merged into one
+    for tag in ["c", "d"] {
+        let dir = source.path().join(tag);
+        write_unique_files(&dir, tag, 10)?;
+        let indexed = repo.to_indexed_ids()?;
+        let _ = indexed.backup(
+            &opts,
+            &PathList::from_iter(Some(dir)),
+            SnapshotFile::default(),
+        )?;
+        repo = indexed.drop_index();
+    }
+    assert_eq!(ids_of(&be, FileType::Index)?.len(), 4);
+    let plan = repo.prune_plan(&prune_opts)?;
+    assert_eq!(plan.stats.index_files_rebuild, 2);
+    repo.prune(&prune_opts, plan)?;
+    let after = ids_of(&be, FileType::Index)?;
+    assert_eq!(after.len(), 3);
+    assert!(before.is_subset(&after));
+
+    repo.check(CheckOptions::default().read_data(true))?
+        .is_ok()?;
+    Ok(())
+}
