@@ -1,6 +1,9 @@
 use std::{
     num::NonZeroU32,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{JoinHandle, scope},
     time::{Duration, SystemTime},
 };
@@ -842,6 +845,10 @@ impl Actor {
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
 
         let thread = std::thread::spawn(move || {
+            // `readahead_scoped` keeps pulling items after the consumer below
+            // stops at an error, so without this every queued pack would
+            // still be written, each with the backend's full retries.
+            let failed = AtomicBool::new(false);
             scope(|scope| {
                 let status = rx
                     .into_iter()
@@ -852,7 +859,19 @@ impl Actor {
                         (file, PackId::from(id), index)
                     })
                     .readahead_scoped(scope)
-                    .map(|load| fwh.process(load))
+                    .map(|load| {
+                        if failed.load(Ordering::SeqCst) {
+                            return Err(RusticError::new(
+                                ErrorKind::Internal,
+                                "Skipped writing a pack after an earlier pack write failed.",
+                            ));
+                        }
+                        let result = fwh.process(load);
+                        if result.is_err() {
+                            failed.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    })
                     .readahead_scoped(scope)
                     .try_for_each(|index| fwh.index(index?));
                 _ = finish_tx.send(status);
@@ -1308,6 +1327,21 @@ mod tests {
                 backend.pack_writes_done.load(Ordering::SeqCst),
                 done_at_return
             );
+        }
+
+        #[test]
+        fn no_pack_write_starts_after_a_failed_one() {
+            let backend = Arc::new(SlowPackBackend {
+                fail_first_pack: true,
+                ..Default::default()
+            });
+            let packer = packer_on(&backend);
+            for seed in 0..4 {
+                add_blob_filling_a_pack(&packer, seed);
+            }
+
+            assert!(packer.finalize().is_err());
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 1);
         }
 
         #[test]
