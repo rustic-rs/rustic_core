@@ -616,10 +616,13 @@ fn restore_contents<S: Open>(
         })?;
 
     // the first error of the restore tasks; once it is set, the remaining tasks are skipped
-    let first_error = Mutex::new(None);
-    let failed = || first_error.lock().unwrap().is_some();
+    let result = Mutex::new(Ok(()));
+    let failed = || result.lock().unwrap().is_err();
     let fail = |err: Box<RusticError>| {
-        _ = first_error.lock().unwrap().get_or_insert(err);
+        let mut current_result = result.lock().unwrap();
+        if current_result.is_ok() {
+            *current_result = Err(err);
+        }
     };
 
     pool.in_place_scope(|s| {
@@ -711,9 +714,7 @@ fn restore_contents<S: Open>(
                                     sizes_guard[file_idx] = 0;
                                 }
                                 drop(sizes_guard);
-                                if !is_sparse
-                                    && let Err(err) = dest.write_at(path, start, &data)
-                                {
+                                if !is_sparse && let Err(err) = dest.write_at(path, start, &data) {
                                     fail(dest_error(
                                         "Failed to write to the file `{path}`.",
                                         path,
@@ -732,10 +733,7 @@ fn restore_contents<S: Open>(
 
     p.finish();
 
-    match first_error.into_inner().unwrap() {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    result.into_inner().unwrap()
 }
 
 /// Error for a failed operation on `path` in the restore destination

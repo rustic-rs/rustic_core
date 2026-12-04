@@ -158,7 +158,7 @@ fn copy_blobs<BE: DecryptFullBackend>(
         .coalesce(CopyPackBlobs::coalesce)
         .collect();
 
-    let length = blobs
+    let length: u64 = blobs
         .iter()
         .map(|blob| u64::from(blob.locations.length()))
         .sum();
