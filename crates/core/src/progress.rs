@@ -31,7 +31,7 @@ impl Progress {
     /// * `len` - The total length of this progress
     pub fn set_length(&self, len: impl TryInto<u64> + std::fmt::Display + Copy) {
         match len.try_into() {
-            Err(_) => debug!("Error converting {len} to u64; not setting progress lenght"),
+            Err(_) => debug!("Error converting {len} to u64; not setting progress length"),
             Ok(len) => self.0.set_length(len),
         }
     }

@@ -9,9 +9,9 @@ use rstest::rstest;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, ConfigOptions, Credentials, FileType, IndexedFull, KeyOptions,
-    LocalDestination, LsOptions, PathList, ReadBackend, Repository, RepositoryBackends,
-    RepositoryOptions, RestoreOptions, WriteBackend,
+    BackupOptions, ConfigOptions, Credentials, FileType, IndexedFull, KeyOptions, LocalDestination,
+    LsOptions, PathList, ReadBackend, Repository, RepositoryBackends, RepositoryOptions,
+    RestoreOptions, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
