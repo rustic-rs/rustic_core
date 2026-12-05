@@ -11,7 +11,10 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{
+        IndexFile, IndexId, IndexPack, PackHeader, PackHeaderRef, indexfile::IndexMarkType,
+        packfile::PackId,
+    },
     repository::{Open, Repository},
 };
 
@@ -92,7 +95,7 @@ pub(crate) fn repair_index<S: Open>(
                     ..Default::default()
                 };
                 if !dry_run {
-                    // write pack file to index - without the delete mark
+                    // Re-indexing a pack makes it active again.
                     indexer.write().unwrap().add(pack)?;
                 }
             }
@@ -107,7 +110,7 @@ pub(crate) fn repair_index<S: Open>(
 
 struct PackChecker {
     index_ids: Vec<IndexId>,
-    packs: HashMap<PackId, u32>,
+    packs: HashMap<PackId, (u32, IndexMarkType)>,
     packs_to_read: Vec<(PackId, Option<u32>, u32)>,
 }
 
@@ -121,11 +124,22 @@ impl PackChecker {
             .map(IndexId::from)
             .collect();
         let p = repo.progress_spinner("listing packs...");
-        let packs: HashMap<_, _> = be
+        let mut packs: HashMap<_, _> = be
             .list_with_size(FileType::Pack)?
             .into_iter()
-            .map(|(id, size)| (PackId::from(id), size))
+            .map(|(id, size)| (PackId::from(id), (size, IndexMarkType::Delete)))
             .collect();
+        p.finish();
+
+        // Use the same mark priority as prune when dropping duplicate pack entries.
+        let p = repo.progress_counter("checking pack marks...");
+        for index in be.stream_list::<IndexFile>(index_ids.clone(), &p)? {
+            for pack in index?.1.all_packs() {
+                if let Some((_, mark)) = packs.get_mut(&pack.id) {
+                    *mark = (*mark).min(pack.mark);
+                }
+            }
+        }
         p.finish();
 
         Ok(Self {
@@ -141,13 +155,17 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
+            if self.packs.get(&id).is_some_and(|(_, mark)| *mark != p.mark) {
+                changed = true;
+                continue;
+            }
             match self.packs.remove(&id) {
                 None => {
                     // this pack either does not exist or was already indexed in another index file => remove from index!
                     debug!("removing non-existing pack {id} from index");
                     changed = true;
                 }
-                Some(size) => {
+                Some((size, _)) => {
                     if index_size != size {
                         info!(
                             "pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header"
@@ -174,7 +192,7 @@ impl PackChecker {
     fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32)> {
         // add packs which are listed but not contained in the index
         self.packs_to_read
-            .extend(self.packs.into_iter().map(|(id, size)| (id, None, size)));
+            .extend(self.packs.into_iter().map(|(id, (size, _))| (id, None, size)));
         self.packs_to_read
     }
 }
@@ -228,15 +246,23 @@ mod tests {
         },
     };
 
+    use rstest::rstest;
+
     use crate::{
         BackupOptions, ConfigOptions, Credentials, FileType, IndexedIdsStatus, KeyOptions,
         ParentOptions, ReadBackend, RepairIndexOptions, Repository, RepositoryBackends,
         RepositoryOptions, WriteBackend,
-        backend::MockBackend,
-        index::ReadIndex,
-        repofile::{MasterKey, SnapshotFile},
+        backend::{MockBackend, decrypt::DecryptWriteBackend},
+        blob::{BlobId, tree::Tree},
+        index::{
+            GlobalIndex, ReadIndex,
+            binarysorted::{IndexCollector, IndexType},
+        },
+        repofile::{IndexFile, MasterKey, SnapshotFile, indexfile::IndexMarkType},
         test_support::{MemoryBackend, MemorySource},
     };
+
+    use super::PackChecker;
 
     #[test]
     fn repair_preserves_index_published_after_pack_listing() -> anyhow::Result<()> {
@@ -311,5 +337,115 @@ mod tests {
             &[PathBuf::from("source")],
         )?;
         Ok((repo, snapshot))
+    }
+
+    fn repository_with_marked_packs(
+        mark: IndexMarkType,
+    ) -> anyhow::Result<(Repository<IndexedIdsStatus>, SnapshotFile)> {
+        let (repo, snapshot) = repository_with_snapshot()?;
+        let indexes = repo
+            .stream_files::<IndexFile>()?
+            .collect::<crate::RusticResult<Vec<_>>>()?;
+        for (id, index) in indexes {
+            let mut marked = IndexFile::default();
+            for mut pack in index.packs {
+                pack.mark = mark;
+                marked.add(pack);
+            }
+            _ = repo.dbe().save_file(&marked)?;
+            repo.dbe().remove(FileType::Index, &id, true)?;
+        }
+        Ok((repo, snapshot))
+    }
+
+    #[rstest]
+    #[case::marked_before_active(IndexMarkType::Delete, true, IndexMarkType::None)]
+    #[case::active_before_marked(IndexMarkType::Delete, false, IndexMarkType::None)]
+    #[case::recover_before_active(IndexMarkType::Recover, true, IndexMarkType::Recover)]
+    #[case::active_before_recover(IndexMarkType::Recover, false, IndexMarkType::Recover)]
+    fn repair_preserves_preferred_pack_regardless_of_index_order(
+        #[case] mark: IndexMarkType,
+        #[case] marked_first: bool,
+        #[case] preferred: IndexMarkType,
+    ) -> anyhow::Result<()> {
+        let (repo, snapshot) = repository_with_snapshot()?;
+        let mut indexes = repo
+            .stream_files::<IndexFile>()?
+            .collect::<crate::RusticResult<Vec<_>>>()?
+            .into_iter()
+            .map(|(_, index)| index)
+            .collect::<Vec<_>>();
+        let root = BlobId::from(snapshot.tree);
+        let mut pack = indexes
+            .iter()
+            .flat_map(|index| &index.packs)
+            .find(|pack| pack.blobs.iter().any(|blob| blob.id == root))
+            .unwrap()
+            .clone();
+        let pack_id = pack.id;
+        pack.mark = mark;
+        let mut marked = IndexFile::default();
+        marked.add(pack);
+        _ = repo.dbe().save_file(&marked)?;
+        if marked_first {
+            indexes.insert(0, marked);
+        } else {
+            indexes.push(marked);
+        }
+
+        let mut checker = PackChecker::new(&repo)?;
+        let repaired = indexes
+            .into_iter()
+            .flat_map(|index| checker.check_pack(index, false).0.all_packs())
+            .collect::<Vec<_>>();
+        assert!(checker.into_pack_to_read().is_empty());
+        assert_eq!(
+            repaired
+                .iter()
+                .filter(|pack| pack.id == pack_id)
+                .map(|pack| pack.mark)
+                .collect::<Vec<_>>(),
+            [preferred],
+        );
+
+        let mut collector = IndexCollector::new(IndexType::Full);
+        collector.extend(repaired);
+        let index = GlobalIndex::new_from_index(collector.into_index());
+        assert!(
+            !Tree::from_backend(repo.dbe(), &index, snapshot.tree)?
+                .nodes
+                .is_empty()
+        );
+        repo.repair_index(&RepairIndexOptions::default(), false)?;
+        let repo = repo.to_indexed()?;
+        assert_eq!(repo.index().has_tree(&snapshot.tree), !preferred.has_mark());
+        let indexes = repo.stream_files::<IndexFile>()?;
+        let mut marks = Vec::new();
+        for index in indexes {
+            marks.extend(
+                index?
+                    .1
+                    .all_packs()
+                    .filter(|pack| pack.id == pack_id)
+                    .map(|pack| pack.mark),
+            );
+        }
+        assert_eq!(marks, [preferred]);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::preserve_mark(false)]
+    #[case::read_all_reactivates(true)]
+    fn repair_handles_marked_only_packs(
+        #[case] read_all: bool,
+        #[values(IndexMarkType::Delete, IndexMarkType::Recover)] mark: IndexMarkType,
+    ) -> anyhow::Result<()> {
+        let (repo, snapshot) = repository_with_marked_packs(mark)?;
+        repo.repair_index(&RepairIndexOptions::default().read_all(read_all), false)?;
+        let repo = repo.to_indexed()?;
+        assert_eq!(repo.index().has_tree(&snapshot.tree), read_all);
+        assert!(!repo.get_tree(&snapshot.tree)?.nodes.is_empty());
+        Ok(())
     }
 }
