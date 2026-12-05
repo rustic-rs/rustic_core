@@ -94,7 +94,7 @@ pub trait ReadIndex {
     /// * `tpe` - The type of the blobs
     fn total_size(&self, tpe: BlobType) -> u64;
 
-    /// Check if the index contains the given blob
+    /// Check if the index contains the given blob - doesn't use marked packfiles
     ///
     /// # Arguments
     ///
@@ -128,7 +128,7 @@ pub trait ReadIndex {
         self.get_id(BlobType::Data, &BlobId::from(**id))
     }
 
-    /// Check if the index contains the given tree
+    /// Check if the index contains the given tree - doesn't use marked packfiles
     ///
     /// # Arguments
     ///
@@ -141,7 +141,7 @@ pub trait ReadIndex {
         self.has(BlobType::Tree, &BlobId::from(**id))
     }
 
-    /// Check if the index contains the given data blob
+    /// Check if the index contains the given data blob - doesn't use marked packfiles
     ///
     /// # Arguments
     ///
@@ -195,39 +195,14 @@ pub struct GlobalIndex {
 }
 
 impl ReadIndex for GlobalIndex {
-    /// Get an [`IndexEntry`] from the index
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// # Returns
-    ///
-    /// The [`IndexEntry`] - If it exists otherwise `None`
     fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry> {
         self.index.get_id(tpe, id)
     }
 
-    /// Get the total size of all blobs of the given type
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blobs
     fn total_size(&self, tpe: BlobType) -> u64 {
         self.index.total_size(tpe)
     }
 
-    /// Check if the index contains the given blob
-    ///
-    /// # Arguments
-    ///
-    /// * `tpe` - The type of the blob
-    /// * `id` - The id of the blob
-    ///
-    /// # Returns
-    ///
-    /// `true` if the index contains the blob otherwise `false`
     fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.index.has(tpe, id)
     }
@@ -268,7 +243,7 @@ impl GlobalIndex {
     ) -> RusticResult<Self> {
         p.set_title("reading index...");
         for index in be.stream_all::<IndexFile>(p)? {
-            collector.extend(index?.1.packs);
+            collector.extend(index?.1.all_packs());
         }
 
         p.finish();

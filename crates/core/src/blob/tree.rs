@@ -664,7 +664,7 @@ impl TreeStreamerOnce {
         ids: Vec<TreeId>,
         p: Progress,
     ) -> RusticResult<Self> {
-        p.set_length(ids.len() as u64);
+        p.set_length(ids.len());
 
         let (out_tx, out_rx) = bounded(constants::MAX_TREE_LOADER);
         let (in_tx, in_rx) = unbounded();

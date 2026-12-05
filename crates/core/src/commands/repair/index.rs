@@ -75,14 +75,7 @@ pub(crate) fn repair_index<S: Open>(
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
 
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}` to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
+    p.set_length(pack_read_header.len());
     for (id, size_hint, packsize) in pack_read_header {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, size_hint, packsize) {
@@ -196,14 +189,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     let p = repo.progress_counter("reading pack headers");
 
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}`  to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
+    p.set_length(pack_read_header.len());
 
     let index_packs: Vec<_> = pack_read_header
         .into_iter()

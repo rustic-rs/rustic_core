@@ -298,7 +298,7 @@ pub(crate) fn check_repository<S: Open>(
 
         repo.warm_up_wait(packs.iter().map(|pack| pack.id))?;
 
-        let total_pack_size = packs.iter().map(|pack| u64::from(pack.pack_size())).sum();
+        let total_pack_size: u64 = packs.iter().map(|pack| u64::from(pack.pack_size())).sum();
         let p = repo.progress_bytes("reading pack data...");
         p.set_length(total_pack_size);
 
@@ -390,7 +390,7 @@ fn check_cache_files(
         return Ok(());
     }
 
-    let total_size = files.values().map(|size| u64::from(*size)).sum();
+    let total_size: u64 = files.values().map(|size| u64::from(*size)).sum();
     p.set_length(total_size);
 
     files

@@ -218,7 +218,7 @@ fn warm_up_command<S>(
         WarmUpType::WarmUp => format!("warming up {tpe}(s)..."),
         WarmUpType::Wait => format!("waiting for {tpe}(s) to be ready..."),
     });
-    p.set_length(total as u64);
+    p.set_length(total);
 
     let chunks = ids.chunks(batch_size);
     for batch in &chunks {
@@ -498,7 +498,7 @@ fn warm_up_repo<S>(
     ids: impl ExactSizeIterator<Item = Id>,
 ) -> RusticResult<()> {
     let progress_bar = repo.progress_counter("warming up {tpe}(s)...");
-    progress_bar.set_length(ids.len() as u64);
+    progress_bar.set_length(ids.len());
 
     let pool = ThreadPoolBuilder::new()
         .num_threads(constants::MAX_READER_THREADS_NUM)

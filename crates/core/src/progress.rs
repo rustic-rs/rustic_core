@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use log::{info, warn};
+use log::{debug, info, warn};
 
 /// A progress used to indicate/update the status of something which is being processed
 #[derive(Debug, Clone)]
@@ -29,8 +29,11 @@ impl Progress {
     /// # Arguments
     ///
     /// * `len` - The total length of this progress
-    pub fn set_length(&self, len: u64) {
-        self.0.set_length(len);
+    pub fn set_length(&self, len: impl TryInto<u64> + std::fmt::Display + Copy) {
+        match len.try_into() {
+            Err(_) => debug!("Error converting {len} to u64; not setting progress length"),
+            Ok(len) => self.0.set_length(len),
+        }
     }
 
     /// Set title for this progress
