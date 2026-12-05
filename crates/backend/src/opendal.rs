@@ -385,7 +385,23 @@ impl ReadBackend for OpenDALBackend {
     ///
     /// * `tpe` - The type of the files to list.
     ///
+    /// # Errors
+    ///
+    /// * If the folder could not be listed completely.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        let (entries, errors) = self.list_with_size_and_errors(tpe);
+        errors.into_iter().next().map_or(Ok(entries), Err)
+    }
+
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// The lister ends after its first error, so there is at most one error, and the files
+    /// listed before it are returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
         fn length(entry: &Metadata, file_name: &str, tpe: FileType) -> Option<u32> {
             let length = entry.content_length();
             length.try_into().inspect_err(|err| {
@@ -396,16 +412,16 @@ impl ReadBackend for OpenDALBackend {
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
             return match self.operator.stat("config") {
-                Ok(meta) => Ok(vec![(Id::default(), length(&meta, "config", tpe).unwrap_or_default())]),
-                Err(err) if err.kind() == opendal::ErrorKind::NotFound => Ok(Vec::new()),
-                Err(err) => Err(err).map_err(|err|
+                Ok(meta) => (vec![(Id::default(), length(&meta, "config", tpe).unwrap_or_default())], Vec::new()),
+                Err(err) if err.kind() == opendal::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+                Err(err) => (Vec::new(), vec![
                     RusticError::with_source(
                         ErrorKind::Backend,
                         "Getting Metadata of type `{type}` failed in the backend. Please check if `{type}` exists.",
                         err,
                     )
                     .attach_context("type", tpe.to_string())
-                ),
+                ]),
             };
         }
 
@@ -414,16 +430,24 @@ impl ReadBackend for OpenDALBackend {
             recursive: true,
             ..Default::default()
         };
-        let lister = self
-            .operator
-            .lister_options(&path, list_options)
-            .map_err(|err| {
-                RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
-                    .attach_context("type", tpe.to_string())
-            })?;
+        let lister = match self.operator.lister_options(&path, list_options) {
+            Ok(lister) => lister,
+            Err(err) => {
+                let err = RusticError::with_source(
+                    ErrorKind::Backend,
+                    "Listing failed for `{type}`",
+                    err,
+                )
+                .attach_context("type", tpe.to_string());
+                return (Vec::new(), vec![err]);
+            }
+        };
         let mut entries = Vec::new();
         for r in lister {
-            let entry = r.map_err(|err| listing_error(tpe, err))?;
+            let entry = match r {
+                Ok(entry) => entry,
+                Err(err) => return (entries, vec![listing_error(tpe, err)]),
+            };
             let metadata = entry.metadata();
             if !metadata.is_file() {
                 continue;
@@ -436,7 +460,7 @@ impl ReadBackend for OpenDALBackend {
                 entries.push((id, length));
             }
         }
-        Ok(entries)
+        (entries, Vec::new())
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
@@ -772,6 +796,7 @@ mod tests {
         let still_readable = fs::read_dir(&snapshots).is_ok();
         let list = backend.list(FileType::Snapshot);
         let list_with_size = backend.list_with_size(FileType::Snapshot);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Snapshot);
         fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&root).unwrap();
         if still_readable {
@@ -780,6 +805,8 @@ mod tests {
 
         assert!(list.is_err(), "got {list:?}");
         assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1, "got {errors:?}");
     }
 
     #[test]

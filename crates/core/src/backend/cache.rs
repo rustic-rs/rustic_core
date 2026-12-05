@@ -88,6 +88,29 @@ impl ReadBackend for CachedBackend {
         Ok(list)
     }
 
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// Cached files that are not in the list are only removed if the list is complete.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        let (list, errors) = self.be.list_with_size_and_errors(tpe);
+
+        if errors.is_empty()
+            && tpe.is_cacheable()
+            && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
+        {
+            warn!(
+                "Error in cache backend removing files {tpe:?}: {}",
+                err.display_log()
+            );
+        }
+
+        (list, errors)
+    }
+
     /// Reads full data of the given file.
     ///
     /// # Arguments

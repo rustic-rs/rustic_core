@@ -286,6 +286,20 @@ impl ReadBackend for LocalBackend {
     /// A file that no longer exists when its metadata is queried is left out.
     /// A file whose length does not fit in u32 is logged and left out.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        let (entries, errors) = self.list_with_size_and_errors(tpe);
+        errors.into_iter().next().map_or(Ok(entries), Err)
+    }
+
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// The listing goes on after an error, so the files of the readable folders are returned
+    /// together with one error for each folder or file that could not be read.
+    /// Files are left out for the same reasons as in `list_with_size`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
         fn length<E: Debug>(
             meta: Result<Metadata, E>,
             file_name: &str,
@@ -308,21 +322,25 @@ impl ReadBackend for LocalBackend {
 
         if tpe == FileType::Config {
             if path.exists() {
-                return Ok(vec![(Id::default(), {
-                    length(path.metadata(), "config", tpe).unwrap_or_default()
-                })]);
+                return (
+                    vec![(Id::default(), {
+                        length(path.metadata(), "config", tpe).unwrap_or_default()
+                    })],
+                    Vec::new(),
+                );
             }
-            return Ok(Vec::new());
+            return (Vec::new(), Vec::new());
         }
 
         let mut entries = Vec::new();
+        let mut errors = Vec::new();
         for r in WalkDir::new(path) {
             let entry = match r {
                 Ok(entry) => entry,
-                Err(err) => match listing_error(tpe, err) {
-                    Some(err) => return Err(err),
-                    None => continue,
-                },
+                Err(err) => {
+                    errors.extend(listing_error(tpe, err));
+                    continue;
+                }
             };
             if !entry.file_type().is_file() {
                 continue;
@@ -333,18 +351,18 @@ impl ReadBackend for LocalBackend {
             };
             let metadata = match entry.metadata() {
                 Ok(metadata) => metadata,
-                Err(err) => match listing_error(tpe, err) {
-                    Some(err) => return Err(err),
-                    // the file was removed after the folder was read
-                    None => continue,
-                },
+                Err(err) => {
+                    // no error if the file was removed after the folder was read
+                    errors.extend(listing_error(tpe, err));
+                    continue;
+                }
             };
             if let Some(length) = length(Ok::<_, walkdir::Error>(metadata), &name, tpe) {
                 entries.push((id, length));
             }
         }
 
-        Ok(entries)
+        (entries, errors)
     }
 
     /// Reads full data of the given file.
@@ -754,6 +772,7 @@ mod tests {
         let still_readable = fs::read_dir(&snapshots).is_ok();
         let list = backend.list(FileType::Snapshot);
         let list_with_size = backend.list_with_size(FileType::Snapshot);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Snapshot);
         fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
         fs::remove_dir_all(&repo).unwrap();
         if still_readable {
@@ -762,6 +781,50 @@ mod tests {
 
         assert!(list.is_err(), "got {list:?}");
         assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1, "got {errors:?}");
+    }
+
+    #[test]
+    fn listing_with_errors_returns_the_readable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("partly-unreadable");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        let readable = Id::random();
+        let unreadable = loop {
+            let id = Id::random();
+            if id.to_hex().as_str()[..2] != readable.to_hex().as_str()[..2] {
+                break id;
+            }
+        };
+        for id in [readable, unreadable] {
+            backend
+                .write_bytes(
+                    FileType::Pack,
+                    &id,
+                    false,
+                    Bytes::from_static(b"pack").into(),
+                )
+                .unwrap();
+        }
+
+        let folder = repo.join("data").join(&unreadable.to_hex().as_str()[..2]);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that can read the folder anyway (root) cannot test this.
+        let still_readable = fs::read_dir(&folder).is_ok();
+        let list_with_size = backend.list_with_size(FileType::Pack);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Pack);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+        if still_readable {
+            return;
+        }
+
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, vec![(readable, 4)]);
+        assert_eq!(errors.len(), 1, "got {errors:?}");
     }
 
     #[test]
