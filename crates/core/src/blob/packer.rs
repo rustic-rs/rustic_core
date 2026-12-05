@@ -1,6 +1,9 @@
 use std::{
     num::NonZeroU32,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{JoinHandle, scope},
     time::{Duration, SystemTime},
 };
@@ -212,6 +215,9 @@ pub struct Packer<BE: DecryptWriteBackend> {
     sender: Sender<(Bytes, BlobId)>,
     /// The receiver to receive the status from the raw packer.
     finish: Receiver<RusticResult<PackerStats>>,
+    /// Set by `finalize`, so a packer dropped without it, after an error,
+    /// does not save its unfinished pack.
+    finalizing: Arc<AtomicBool>,
     thread: Arc<JoinedOnDrop>,
 }
 
@@ -262,11 +268,20 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         let (finish_tx, finish_rx) = bounded::<RusticResult<PackerStats>>(0);
         let raw_packer_handle = raw_packer.clone();
         let indexer_handle = indexer.clone();
+        let finalizing = Arc::new(AtomicBool::new(false));
+        let finalizing_handle = finalizing.clone();
 
         let thread = std::thread::spawn(move || {
+            // set once the channel closes; the pipeline below hands on the
+            // blobs it still holds only after that
+            let closed = AtomicBool::new(false);
             scope(|scope| {
                 let status = rx
                     .into_iter()
+                    .chain(std::iter::from_fn(|| {
+                        closed.store(true, Ordering::SeqCst);
+                        None
+                    }))
                     .readahead_scoped(scope)
                     // early check if id is already contained
                     .filter(|(_, id)| !indexer.read().unwrap().has(id))
@@ -284,13 +299,24 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                             .map_or_else(|_| true, |(_, id, _, _)| !indexer.read().unwrap().has(id))
                     })
                     .try_for_each(|item: RusticResult<_>| -> RusticResult<()> {
+                        // a packer dropped without `finalize` adds nothing more, as
+                        // adding may save a pack that is full or old enough
+                        if closed.load(Ordering::SeqCst) && !finalizing.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         let (data, id, data_len, ul) = item?;
                         raw_packer
                             .write()
                             .unwrap()
                             .add_raw(data.into(), &id, data_len, ul)
                     })
-                    .and_then(|()| raw_packer.write().unwrap().finalize());
+                    .and_then(|()| {
+                        if finalizing.load(Ordering::SeqCst) {
+                            raw_packer.write().unwrap().finalize()
+                        } else {
+                            Ok(PackerStats::default())
+                        }
+                    });
                 _ = finish_tx.send(status);
             });
         });
@@ -300,6 +326,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
             indexer: indexer_handle,
             sender: tx,
             finish: finish_rx,
+            finalizing: finalizing_handle,
             thread: Arc::new(JoinedOnDrop(Some(thread))),
         })
     }
@@ -365,6 +392,7 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
     ///
     /// * If the channel could not be dropped
     pub fn finalize(self) -> RusticResult<PackerStats> {
+        self.finalizing.store(true, Ordering::SeqCst);
         // cancel channel
         drop(self.sender);
         // wait for items in channel to be processed
@@ -842,6 +870,10 @@ impl Actor {
         let (finish_tx, finish_rx) = bounded::<RusticResult<()>>(0);
 
         let thread = std::thread::spawn(move || {
+            // `readahead_scoped` keeps pulling items after the consumer below
+            // stops at an error, so without this every queued pack would
+            // still be written, each with the backend's full retries.
+            let failed = AtomicBool::new(false);
             scope(|scope| {
                 let status = rx
                     .into_iter()
@@ -852,7 +884,19 @@ impl Actor {
                         (file, PackId::from(id), index)
                     })
                     .readahead_scoped(scope)
-                    .map(|load| fwh.process(load))
+                    .map(|load| {
+                        if failed.load(Ordering::SeqCst) {
+                            return Err(RusticError::new(
+                                ErrorKind::Internal,
+                                "Skipped writing a pack after an earlier pack write failed.",
+                            ));
+                        }
+                        let result = fwh.process(load);
+                        if result.is_err() {
+                            failed.store(true, Ordering::SeqCst);
+                        }
+                        result
+                    })
                     .readahead_scoped(scope)
                     .try_for_each(|index| fwh.index(index?));
                 _ = finish_tx.send(status);
@@ -1311,17 +1355,66 @@ mod tests {
         }
 
         #[test]
-        fn dropping_a_packer_waits_for_its_pack_writes() {
+        fn no_pack_write_starts_after_a_failed_one() {
+            let backend = Arc::new(SlowPackBackend {
+                fail_first_pack: true,
+                ..Default::default()
+            });
+            let packer = packer_on(&backend);
+            for seed in 0..4 {
+                add_blob_filling_a_pack(&packer, seed);
+            }
+
+            assert!(packer.finalize().is_err());
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_packer_dropped_without_finalize_does_not_save_its_unfinished_pack() {
+            let backend = Arc::new(SlowPackBackend::default());
+            let packer = packer_on(&backend);
+            let data = Bytes::from(vec![0; 100]);
+            _ = packer.add(data.clone(), BlobId::from(hash(&data)));
+
+            drop(packer);
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 0);
+
+            let packer = packer_on(&backend);
+            _ = packer.add(data.clone(), BlobId::from(hash(&data)));
+            _ = packer.finalize().unwrap();
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_packer_dropped_without_finalize_saves_no_pack_from_blobs_still_in_flight() {
             let backend = Arc::new(SlowPackBackend::default());
             let packer = packer_on(&backend);
             add_blob_filling_a_pack(&packer, 0);
+
+            drop(packer);
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn dropping_a_packer_waits_for_its_pack_writes() {
+            let backend = Arc::new(SlowPackBackend::default());
+            let packer = packer_on(&backend);
+            // blobs the pipeline still holds are not packed on a drop, so add
+            // until one has moved through and its pack write started
+            for seed in 0.. {
+                add_blob_filling_a_pack(&packer, seed);
+                sleep(Duration::from_millis(10));
+                if backend.pack_writes_started.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+            }
 
             drop(packer);
             assert_eq!(
                 backend.pack_writes_done.load(Ordering::SeqCst),
                 backend.pack_writes_started.load(Ordering::SeqCst)
             );
-            assert_eq!(backend.pack_writes_done.load(Ordering::SeqCst), 1);
+            assert!(backend.pack_writes_done.load(Ordering::SeqCst) > 0);
         }
     }
 }
