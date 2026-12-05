@@ -2,7 +2,7 @@
 use derive_setters::Setters;
 use log::{debug, info, warn};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::{
     backend::{
@@ -109,6 +109,8 @@ struct PackChecker {
     packs: HashMap<PackId, u32>,
     /// whether all packs could be listed
     listing_complete: bool,
+    /// listed packs which were already found in an index file (only kept if the listing is incomplete)
+    seen: HashSet<PackId>,
     packs_to_read: Vec<(PackId, Option<u32>, u32)>,
 }
 
@@ -140,6 +142,7 @@ impl PackChecker {
         Ok(Self {
             packs,
             listing_complete: errors.is_empty(),
+            seen: HashSet::new(),
             packs_to_read: Vec::new(),
         })
     }
@@ -151,7 +154,7 @@ impl PackChecker {
             let index_size = p.pack_size();
             let id = p.id;
             match self.packs.remove(&id) {
-                None if !self.listing_complete => {
+                None if !self.listing_complete && !self.seen.contains(&id) => {
                     // the pack may exist in a part of the repository which could not be listed => keep it
                     new_index.add(p);
                 }
@@ -161,6 +164,9 @@ impl PackChecker {
                     changed = true;
                 }
                 Some(size) => {
+                    if !self.listing_complete {
+                        _ = self.seen.insert(id);
+                    }
                     if index_size != size {
                         info!(
                             "pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header"
@@ -240,6 +246,7 @@ mod tests {
         PackChecker {
             packs: HashMap::new(),
             listing_complete,
+            seen: HashSet::new(),
             packs_to_read: Vec::new(),
         }
     }
@@ -265,5 +272,19 @@ mod tests {
         let (new_index, changed) = checker(false).check_pack(index_with_one_pack(), false);
         assert!(!changed);
         assert_eq!(new_index.len(), 1);
+    }
+
+    #[test]
+    fn listed_pack_is_removed_from_a_second_index_file_if_listing_is_incomplete() {
+        let index = index_with_one_pack();
+        let mut checker = checker(false);
+        let pack = &index.packs[0];
+        _ = checker.packs.insert(pack.id, pack.pack_size());
+
+        let (first, _) = checker.check_pack(index.clone(), false);
+        let (second, changed) = checker.check_pack(index, false);
+        assert_eq!(first.len(), 1);
+        assert!(changed);
+        assert!(second.is_empty());
     }
 }
