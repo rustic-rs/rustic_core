@@ -2,6 +2,23 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.14.1](https://github.com/rustic-rs/rustic_core/compare/rustic_core-v0.14.0...rustic_core-v0.14.1) - 2026-12-05
+
+### Added
+
+- make prune more resistent in combination with pre-0.14 prunes ([#664](https://github.com/rustic-rs/rustic_core/pull/664))
+
+### Fixed
+
+- *(index)* read blobs from packs marked for deletion when no live pack holds them ([#673](https://github.com/rustic-rs/rustic_core/pull/673))
+- better error handling for Progress set_length ([#686](https://github.com/rustic-rs/rustic_core/pull/686))
+- *(prune)* don't rewrite index files that the indexer wrote full ([#687](https://github.com/rustic-rs/rustic_core/pull/687))
+- *(prune)* write the delete marks for unindexed packs when no index file is rewritten ([#669](https://github.com/rustic-rs/rustic_core/pull/669))
+- *(restore)* return errors from restoring file contents instead of panicking ([#603](https://github.com/rustic-rs/rustic_core/pull/603))
+- *(packer)* join the pack writer threads before finalize returns and on drop ([#672](https://github.com/rustic-rs/rustic_core/pull/672))
+- relativate additional-pack warning ([#680](https://github.com/rustic-rs/rustic_core/pull/680))
+- *(restore)* don't set permissions through a symlink that stands in for another node ([#650](https://github.com/rustic-rs/rustic_core/pull/650))
+
 ## [0.14.0](https://github.com/rustic-rs/rustic_core/compare/rustic_core-v0.13.0...rustic_core-v0.14.0) - 2026-11-17
 
 ### Added
