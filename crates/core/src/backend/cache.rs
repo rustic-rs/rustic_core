@@ -681,3 +681,31 @@ impl Cache {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    #[test]
+    fn cache_is_not_purged_if_listing_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(RepositoryId::default(), Some(dir.path().to_path_buf())).unwrap();
+        let id = Id::random();
+        let path = cache.path(FileType::Snapshot, &id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"snapshot").unwrap();
+        let mut mock = MockBackend::new();
+        let _ = mock.expect_list_with_size_and_errors().returning(|_| {
+            let error = RusticError::new(ErrorKind::Backend, "listing failed");
+            (Vec::new(), vec![error])
+        });
+        let be = CachedBackend::new_cache(Arc::new(mock), cache);
+
+        let (listed, errors) = be.list_with_size_and_errors(FileType::Snapshot);
+
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1);
+        assert!(path.exists());
+    }
+}

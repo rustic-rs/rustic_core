@@ -804,39 +804,51 @@ mod tests {
         let repo = temp_repo("partly-unreadable");
         let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
         backend.create().unwrap();
-        let readable = Id::random();
-        let unreadable = loop {
+        // three packs in three `data/` sub-folders; two of them are made unreadable, so a
+        // listing that stops at its first error is caught whatever the order of the folders
+        let mut ids: Vec<Id> = Vec::new();
+        while ids.len() < 3 {
             let id = Id::random();
-            if id.to_hex().as_str()[..2] != readable.to_hex().as_str()[..2] {
-                break id;
+            if ids
+                .iter()
+                .all(|other| other.to_hex().as_str()[..2] != id.to_hex().as_str()[..2])
+            {
+                ids.push(id);
             }
-        };
-        for id in [readable, unreadable] {
+        }
+        for id in &ids {
             backend
                 .write_bytes(
                     FileType::Pack,
-                    &id,
+                    id,
                     false,
                     Bytes::from_static(b"pack").into(),
                 )
                 .unwrap();
         }
 
-        let folder = repo.join("data").join(&unreadable.to_hex().as_str()[..2]);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o000)).unwrap();
-        // A process that can read the folder anyway (root) cannot test this.
-        let still_readable = fs::read_dir(&folder).is_ok();
+        let folders: Vec<_> = ids[1..]
+            .iter()
+            .map(|id| repo.join("data").join(&id.to_hex().as_str()[..2]))
+            .collect();
+        for folder in &folders {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // A process that can read the folders anyway (root) cannot test this.
+        let still_readable = fs::read_dir(&folders[0]).is_ok();
         let list_with_size = backend.list_with_size(FileType::Pack);
         let (listed, errors) = backend.list_with_size_and_errors(FileType::Pack);
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        for folder in &folders {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         fs::remove_dir_all(&repo).unwrap();
         if still_readable {
             return;
         }
 
         assert!(list_with_size.is_err(), "got {list_with_size:?}");
-        assert_eq!(listed, vec![(readable, 4)]);
-        assert_eq!(errors.len(), 1, "got {errors:?}");
+        assert_eq!(listed, vec![(ids[0], 4)]);
+        assert_eq!(errors.len(), 2, "got {errors:?}");
     }
 
     #[test]
