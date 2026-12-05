@@ -236,6 +236,7 @@ impl ReadBackend for LocalBackend {
     /// # Errors
     ///
     /// * If the folder exists but could not be listed completely.
+    /// * If the metadata of the config file could not be read.
     ///
     /// # Notes
     ///
@@ -243,11 +244,16 @@ impl ReadBackend for LocalBackend {
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
-            return Ok(if self.path.join("config").exists() {
-                vec![Id::default()]
-            } else {
-                Vec::new()
-            });
+            return match self.path.join("config").metadata() {
+                Ok(_) => Ok(vec![Id::default()]),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(err) => Err(RusticError::with_source(
+                    ErrorKind::Backend,
+                    "Getting Metadata of type `{type}` failed in the backend. Please check if `{type}` exists.",
+                    err,
+                )
+                .attach_context("type", tpe.to_string())),
+            };
         }
 
         let mut ids = Vec::new();
@@ -859,10 +865,15 @@ mod tests {
         // a link to itself: its metadata cannot be read (too many levels of links)
         std::os::unix::fs::symlink("config", repo.join("config")).unwrap();
 
+        let list = backend.list(FileType::Config);
         let list_with_size = backend.list_with_size(FileType::Config);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Config);
         fs::remove_dir_all(&repo).unwrap();
 
+        assert!(list.is_err(), "got {list:?}");
         assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1, "got {errors:?}");
     }
 
     #[test]
