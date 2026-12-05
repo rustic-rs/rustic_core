@@ -310,6 +310,21 @@ impl OpenDALBackend {
     }
 }
 
+/// The error returned when listing a repository folder fails.
+///
+/// The lister ends after it has returned an error, so the listing is incomplete: callers such
+/// as `prune` treat the list as the full set, and a silently shortened list is not safe.
+/// A folder that does not exist is not an error here: the services list a missing folder
+/// as empty themselves (for example `fs`, and S3 for a prefix with no objects).
+fn listing_error(tpe: FileType, err: opendal::Error) -> Box<RusticError> {
+    RusticError::with_source(
+        ErrorKind::Backend,
+        "Listing `{type}` failed: the folder could not be read completely.",
+        err,
+    )
+    .attach_context("type", tpe.to_string())
+}
+
 impl ReadBackend for OpenDALBackend {
     /// Returns the location of the backend.
     ///
@@ -351,18 +366,17 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        Ok(lister
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                Id::parse_some(entry.name(), tpe)
-            })
-            .collect())
+        let mut ids = Vec::new();
+        for r in lister {
+            let entry = r.map_err(|err| listing_error(tpe, err))?;
+            if !entry.metadata().is_file() {
+                continue;
+            }
+            if let Some(id) = Id::parse_some(entry.name(), tpe) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Lists all files with their size of the given type.
@@ -407,21 +421,21 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        let entries = lister
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                let metadata = entry.metadata();
-                if !metadata.is_file() {
-                    return None;
-                }
-                let name = entry.name();
-                let id = Id::parse_some(name, tpe)?;
-                let length = length(metadata, name, tpe)?;
-                Some((id, length))
-            })
-            .collect();
+        let mut entries = Vec::new();
+        for r in lister {
+            let entry = r.map_err(|err| listing_error(tpe, err))?;
+            let metadata = entry.metadata();
+            if !metadata.is_file() {
+                continue;
+            }
+            let name = entry.name();
+            let Some(id) = Id::parse_some(name, tpe) else {
+                continue;
+            };
+            if let Some(length) = length(metadata, name, tpe) {
+                entries.push((id, length));
+            }
+        }
         Ok(entries)
     }
 
@@ -723,6 +737,60 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    fn fs_backend(name: &str) -> (PathBuf, OpenDALBackend) {
+        let root = std::env::temp_dir().join(format!(
+            "rustic-opendal-fs-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let options = BTreeMap::from([
+            ("root".to_string(), root.to_string_lossy().to_string()),
+            ("retry".to_string(), "false".to_string()),
+        ]);
+        (root, OpenDALBackend::new("fs", options).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listing_an_unreadable_folder_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (root, backend) = fs_backend("unreadable");
+        let snapshots = root.join("snapshots");
+        fs::create_dir(&snapshots).unwrap();
+        fs::write(snapshots.join(Id::random().to_hex().as_str()), b"snapshot").unwrap();
+        assert_eq!(backend.list(FileType::Snapshot).unwrap().len(), 1);
+
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that can read the folder anyway (root) cannot test this.
+        let still_readable = fs::read_dir(&snapshots).is_ok();
+        let list = backend.list(FileType::Snapshot);
+        let list_with_size = backend.list_with_size(FileType::Snapshot);
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        if still_readable {
+            return;
+        }
+
+        assert!(list.is_err(), "got {list:?}");
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
+    }
+
+    #[test]
+    fn listing_a_missing_folder_is_empty() {
+        let (root, backend) = fs_backend("missing");
+        let list = backend.list(FileType::Snapshot);
+        let list_with_size = backend.list_with_size(FileType::Snapshot);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(list.unwrap(), Vec::<Id>::new());
+        assert_eq!(list_with_size.unwrap(), Vec::<(Id, u32)>::new());
     }
 
     #[test]
