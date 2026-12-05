@@ -63,7 +63,7 @@ mod helpers {
 #[derive(thiserror::Error, Debug, displaydoc::Display)]
 pub enum LocalDestinationErrorKind {
     /// directory creation failed: `{0:?}`
-    DirectoryCreationFailed(std::io::Error),
+    DirectoryCreationFailed(#[source] std::io::Error),
     /// item path `{0:?}` contains invalid components or escapes destination
     ItemPathEscapesDestination(PathBuf),
     /// file `{0:?}` should have a parent
@@ -111,24 +111,24 @@ pub enum LocalDestinationErrorKind {
         source: std::io::Error,
     },
     /// removing directories failed: `{0:?}`
-    DirectoryRemovalFailed(std::io::Error),
+    DirectoryRemovalFailed(#[source] std::io::Error),
     /// removing file failed: `{0:?}`
-    FileRemovalFailed(std::io::Error),
+    FileRemovalFailed(#[source] std::io::Error),
     /// setting time metadata failed: `{0:?}`
-    SettingTimeMetadataFailed(std::io::Error),
+    SettingTimeMetadataFailed(#[source] std::io::Error),
     /// opening file failed: `{0:?}`
-    OpeningFileFailed(std::io::Error),
+    OpeningFileFailed(#[source] std::io::Error),
     /// setting file length failed: `{0:?}`
-    SettingFileLengthFailed(std::io::Error),
+    SettingFileLengthFailed(#[source] std::io::Error),
     /// can't jump to position in file: `{0:?}`
-    CouldNotSeekToPositionInFile(std::io::Error),
+    CouldNotSeekToPositionInFile(#[source] std::io::Error),
     /// couldn't write to buffer: `{0:?}`
-    CouldNotWriteToBuffer(std::io::Error),
+    CouldNotWriteToBuffer(#[source] std::io::Error),
     /// reading exact length of file contents failed: `{0:?}`
-    ReadingExactLengthOfFileFailed(std::io::Error),
+    ReadingExactLengthOfFileFailed(#[source] std::io::Error),
     /// setting file permissions failed: `{0:?}`
     #[cfg(not(windows))]
-    SettingFilePermissionsFailed(std::io::Error),
+    SettingFilePermissionsFailed(#[source] std::io::Error),
     /// refusing to set permissions through `{0:?}`: it is a symlink, but the node is not
     #[cfg(not(windows))]
     SymlinkInPlaceOfNode(PathBuf),
@@ -1032,6 +1032,22 @@ mod tests {
         assert!(dest.read_at("../escaped_file", 0, 4).is_err());
         assert!(dest.get_matching_file("../escaped_file", 4).is_none());
 
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_directory_creation_keeps_its_io_error_as_the_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("file"), "in the way")?;
+
+        let Err(err) = dest.create_dir("file/dir") else {
+            panic!("creating a directory below a file succeeded");
+        };
+
+        let source = std::error::Error::source(&err).expect("the error has no source");
+        assert!(source.downcast_ref::<std::io::Error>().is_some());
         Ok(())
     }
 }
