@@ -272,9 +272,16 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
         let finalizing_handle = finalizing.clone();
 
         let thread = std::thread::spawn(move || {
+            // set once the channel closes; the pipeline below hands on the
+            // blobs it still holds only after that
+            let closed = AtomicBool::new(false);
             scope(|scope| {
                 let status = rx
                     .into_iter()
+                    .chain(std::iter::from_fn(|| {
+                        closed.store(true, Ordering::SeqCst);
+                        None
+                    }))
                     .readahead_scoped(scope)
                     // early check if id is already contained
                     .filter(|(_, id)| !indexer.read().unwrap().has(id))
@@ -292,6 +299,11 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                             .map_or_else(|_| true, |(_, id, _, _)| !indexer.read().unwrap().has(id))
                     })
                     .try_for_each(|item: RusticResult<_>| -> RusticResult<()> {
+                        // a packer dropped without `finalize` adds nothing more, as
+                        // adding may save a pack that is full or old enough
+                        if closed.load(Ordering::SeqCst) && !finalizing.load(Ordering::SeqCst) {
+                            return Ok(());
+                        }
                         let (data, id, data_len, ul) = item?;
                         raw_packer
                             .write()
@@ -1374,17 +1386,35 @@ mod tests {
         }
 
         #[test]
-        fn dropping_a_packer_waits_for_its_pack_writes() {
+        fn a_packer_dropped_without_finalize_saves_no_pack_from_blobs_still_in_flight() {
             let backend = Arc::new(SlowPackBackend::default());
             let packer = packer_on(&backend);
             add_blob_filling_a_pack(&packer, 0);
+
+            drop(packer);
+            assert_eq!(backend.pack_writes_started.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn dropping_a_packer_waits_for_its_pack_writes() {
+            let backend = Arc::new(SlowPackBackend::default());
+            let packer = packer_on(&backend);
+            // blobs the pipeline still holds are not packed on a drop, so add
+            // until one has moved through and its pack write started
+            for seed in 0.. {
+                add_blob_filling_a_pack(&packer, seed);
+                sleep(Duration::from_millis(10));
+                if backend.pack_writes_started.load(Ordering::SeqCst) > 0 {
+                    break;
+                }
+            }
 
             drop(packer);
             assert_eq!(
                 backend.pack_writes_done.load(Ordering::SeqCst),
                 backend.pack_writes_started.load(Ordering::SeqCst)
             );
-            assert_eq!(backend.pack_writes_done.load(Ordering::SeqCst), 1);
+            assert!(backend.pack_writes_done.load(Ordering::SeqCst) > 0);
         }
     }
 }
