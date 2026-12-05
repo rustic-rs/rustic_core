@@ -1,3 +1,5 @@
+use std::mem;
+
 use rayon::prelude::*;
 
 use crate::{
@@ -98,7 +100,7 @@ pub struct IndexCollector(BlobTypeMap<TypeIndexCollector>);
 
 #[derive(Debug)]
 pub struct PackIndexes {
-    c: Index,
+    packs: BlobTypeMap<(Vec<PackId>, EntriesVariants)>,
     tpe: BlobType,
     idx: BlobTypeMap<(u32, usize)>,
 }
@@ -116,6 +118,17 @@ pub(crate) struct TypeIndex {
 pub struct Index(BlobTypeMap<TypeIndex>);
 
 impl Index {
+    pub(crate) fn into_all_packs(mut self) -> impl Iterator<Item = IndexPack> {
+        let marked = PackIndexes::new(BlobTypeMap::init(|blob_type| {
+            let index = &mut self.0[blob_type];
+            (
+                mem::take(&mut index.marked_packs),
+                mem::take(&mut index.marked_entries),
+            )
+        }));
+        self.into_iter().chain(marked)
+    }
+
     /// drop all index entries related to data blobs
     pub(crate) fn drop_data(self) -> Self {
         Self(self.0.map(|blob_type, i| {
@@ -152,9 +165,9 @@ impl IndexCollector {
         }))
     }
 
-    #[must_use]
-    pub fn tree_packs(&self) -> &Vec<(PackId, u32)> {
-        &self.0[BlobType::Tree].packs
+    pub fn tree_packs(&self) -> impl Iterator<Item = &(PackId, u32)> {
+        let trees = &self.0[BlobType::Tree];
+        trees.packs.iter().chain(&trees.marked_packs)
     }
 
     // Turns Collector into an index by sorting the entries by ID.
@@ -206,13 +219,28 @@ impl Extend<IndexPack> for IndexCollector {
     }
 }
 
+impl PackIndexes {
+    fn new(mut packs: BlobTypeMap<(Vec<PackId>, EntriesVariants)>) -> Self {
+        for (_, entries) in packs.values_mut() {
+            if let EntriesVariants::FullEntries(entries) = entries {
+                entries.par_sort_unstable_by_key(|entry| entry.pack_idx);
+            }
+        }
+        Self {
+            packs,
+            tpe: BlobType::Tree,
+            idx: BlobTypeMap::default(),
+        }
+    }
+}
+
 impl Iterator for PackIndexes {
     type Item = IndexPack;
 
     fn next(&mut self) -> Option<Self::Item> {
         let (pack_idx, idx) = loop {
             let (pack_idx, idx) = &mut self.idx[self.tpe];
-            let pack_count = u32::try_from(self.c.0[self.tpe].packs.len())
+            let pack_count = u32::try_from(self.packs[self.tpe].0.len())
                 .expect("pack count should fit into u32");
             if *pack_idx >= pack_count {
                 if self.tpe == BlobType::Data {
@@ -224,12 +252,13 @@ impl Iterator for PackIndexes {
             }
         };
 
+        let (packs, entries) = &self.packs[self.tpe];
         let mut pack = IndexPack {
-            id: self.c.0[self.tpe].packs[*pack_idx as usize],
+            id: packs[*pack_idx as usize],
             ..Default::default()
         };
 
-        if let EntriesVariants::FullEntries(entries) = &self.c.0[self.tpe].entries {
+        if let EntriesVariants::FullEntries(entries) = entries {
             while *idx < entries.len() && entries[*idx].pack_idx == *pack_idx {
                 let entry = &entries[*idx];
                 pack.blobs.push(IndexBlob {
@@ -250,24 +279,8 @@ impl IntoIterator for Index {
     type Item = IndexPack;
     type IntoIter = PackIndexes;
 
-    // Turns Collector into an iterator yielding PackIndex by sorting the entries by pack.
-    fn into_iter(mut self) -> Self::IntoIter {
-        for tc in self.0.values_mut() {
-            if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-            }
-        }
-        PackIndexes {
-            c: Self(self.0.map(|_, mut tc| {
-                if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                    entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-                }
-
-                tc
-            })),
-            tpe: BlobType::Tree,
-            idx: BlobTypeMap::default(),
-        }
+    fn into_iter(self) -> Self::IntoIter {
+        PackIndexes::new(self.0.map(|_, tc| (tc.packs, tc.entries)))
     }
 }
 

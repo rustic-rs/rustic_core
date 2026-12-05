@@ -73,13 +73,13 @@ pub(crate) fn repair_index<S: Open>(
     p.finish();
 
     let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;
 
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
 
     p.set_length(pack_read_header.len());
-    for (id, size_hint, packsize) in pack_read_header {
+    for (id, size_hint, packsize, _) in pack_read_header {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, size_hint, packsize) {
             Err(err) => {
@@ -111,7 +111,7 @@ pub(crate) fn repair_index<S: Open>(
 struct PackChecker {
     index_ids: Vec<IndexId>,
     packs: HashMap<PackId, (u32, IndexMarkType)>,
-    packs_to_read: Vec<(PackId, Option<u32>, u32)>,
+    packs_to_read: Vec<(PackId, Option<u32>, u32, IndexMarkType)>,
 }
 
 impl PackChecker {
@@ -165,7 +165,7 @@ impl PackChecker {
                     debug!("removing non-existing pack {id} from index");
                     changed = true;
                 }
-                Some((size, _)) => {
+                Some((size, mark)) => {
                     if index_size != size {
                         info!(
                             "pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header"
@@ -178,6 +178,7 @@ impl PackChecker {
                             id,
                             Some(PackHeaderRef::from_index_pack(&p).size()),
                             size,
+                            mark,
                         ));
                         changed = true;
                     } else {
@@ -189,10 +190,13 @@ impl PackChecker {
         (new_index, changed)
     }
 
-    fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32)> {
+    fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32, IndexMarkType)> {
         // add packs which are listed but not contained in the index
-        self.packs_to_read
-            .extend(self.packs.into_iter().map(|(id, (size, _))| (id, None, size)));
+        self.packs_to_read.extend(
+            self.packs
+                .into_iter()
+                .map(|(id, (size, _))| (id, None, size, IndexMarkType::None)),
+        );
         self.packs_to_read
     }
 }
@@ -206,33 +210,29 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_list::<IndexFile>(std::mem::take(&mut checker.index_ids), &p)? {
-        collector.extend(checker.check_pack(index?.1, false).0.packs);
+        collector.extend(checker.check_pack(index?.1, false).0.all_packs());
     }
     p.finish();
 
     let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _, _)| *id))?;
 
     let p = repo.progress_counter("reading pack headers");
 
     p.set_length(pack_read_header.len());
 
-    let index_packs: Vec<_> = pack_read_header
-        .into_iter()
-        .map(|(id, size_hint, packsize)| {
-            debug!("reading pack {id}...");
-            let pack = IndexPack {
-                id,
-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),
-                ..Default::default()
-            };
-            p.inc(1);
-            Ok(pack)
-        })
-        .collect::<RusticResult<_>>()?;
+    for (id, size_hint, packsize, mark) in pack_read_header {
+        debug!("reading pack {id}...");
+        collector.extend([IndexPack {
+            id,
+            blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),
+            mark,
+            ..Default::default()
+        }]);
+        p.inc(1);
+    }
     p.finish();
 
-    collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
 }
 
@@ -262,7 +262,7 @@ mod tests {
         test_support::{MemoryBackend, MemorySource},
     };
 
-    use super::PackChecker;
+    use super::{PackChecker, index_checked_from_collector};
 
     #[test]
     fn repair_preserves_index_published_after_pack_listing() -> anyhow::Result<()> {
@@ -341,6 +341,7 @@ mod tests {
 
     fn repository_with_marked_packs(
         mark: IndexMarkType,
+        size_mismatch: bool,
     ) -> anyhow::Result<(Repository<IndexedIdsStatus>, SnapshotFile)> {
         let (repo, snapshot) = repository_with_snapshot()?;
         let indexes = repo
@@ -350,6 +351,9 @@ mod tests {
             let mut marked = IndexFile::default();
             for mut pack in index.packs {
                 pack.mark = mark;
+                if size_mismatch {
+                    pack.size = Some(pack.pack_size() + 1);
+                }
                 marked.add(pack);
             }
             _ = repo.dbe().save_file(&marked)?;
@@ -441,11 +445,32 @@ mod tests {
         #[case] read_all: bool,
         #[values(IndexMarkType::Delete, IndexMarkType::Recover)] mark: IndexMarkType,
     ) -> anyhow::Result<()> {
-        let (repo, snapshot) = repository_with_marked_packs(mark)?;
+        let (repo, snapshot) = repository_with_marked_packs(mark, false)?;
         repo.repair_index(&RepairIndexOptions::default().read_all(read_all), false)?;
         let repo = repo.to_indexed()?;
         assert_eq!(repo.index().has_tree(&snapshot.tree), read_all);
         assert!(!repo.get_tree(&snapshot.tree)?.nodes.is_empty());
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::full(IndexType::Full, false)]
+    #[case::ids(IndexType::DataIds, false)]
+    #[case::full_reread(IndexType::Full, true)]
+    #[case::ids_reread(IndexType::DataIds, true)]
+    fn checked_index_keeps_marked_packs_out_of_deduplication(
+        #[case] index_type: IndexType,
+        #[case] size_mismatch: bool,
+        #[values(IndexMarkType::Delete, IndexMarkType::Recover)] mark: IndexMarkType,
+    ) -> anyhow::Result<()> {
+        let (repo, snapshot) = repository_with_marked_packs(mark, size_mismatch)?;
+        let index = index_checked_from_collector(&repo, IndexCollector::new(index_type))?;
+        assert!(!index.has_tree(&snapshot.tree));
+        assert!(
+            !Tree::from_backend(repo.dbe(), &index, snapshot.tree)?
+                .nodes
+                .is_empty()
+        );
         Ok(())
     }
 }
