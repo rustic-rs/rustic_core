@@ -204,10 +204,16 @@ fn list_files(be: &impl ReadBackend, file_type: FileType, part: &str) -> (BTreeM
 mod tests {
     use std::sync::Arc;
 
+    use bytes::Bytes;
+
     use super::*;
     use crate::{RepositoryBackends, RepositoryOptions, backend::MockBackend};
 
     fn backend(listed: Vec<(Id, u32)>, listing_fails: bool) -> Arc<dyn WriteBackend> {
+        Arc::new(mock(listed, listing_fails))
+    }
+
+    fn mock(listed: Vec<(Id, u32)>, listing_fails: bool) -> MockBackend {
         let mut be = MockBackend::new();
         let _ = be.expect_location().returning(|| "test".to_string());
         let _ = be.expect_list_with_size_and_errors().returning(move |_| {
@@ -218,7 +224,7 @@ mod tests {
             };
             (listed.clone(), errors)
         });
-        Arc::new(be)
+        be
     }
 
     #[test]
@@ -234,5 +240,20 @@ mod tests {
             get_missing_files(&repo, FileType::Snapshot, |_| true).unwrap();
         assert_eq!(missing_hot, Vec::<Id>::new());
         assert_eq!(missing_cold, vec![hot_file]);
+    }
+
+    #[test]
+    fn nothing_is_copied_to_the_cold_part_if_its_listing_failed() {
+        // the hot file is not in the failed cold listing, but it may be in the cold part
+        let mut cold = mock(Vec::new(), true);
+        let _ = cold.expect_write_bytes().never();
+        let mut hot = mock(vec![(Id::random(), 4)], false);
+        let _ = hot
+            .expect_read_full()
+            .returning(|_, _| Ok(Bytes::from_static(b"file")));
+        let be = RepositoryBackends::new(Arc::new(cold), Some(Arc::new(hot)));
+        let repo = Repository::new(&RepositoryOptions::default(), &be).unwrap();
+
+        correct_missing_files(&repo, FileType::Snapshot, |_| true, false).unwrap();
     }
 }

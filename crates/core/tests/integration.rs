@@ -34,6 +34,7 @@ mod integration {
     mod key;
     mod ls;
     mod prune;
+    mod repair_index;
     mod repair_snapshots;
     mod restore;
     mod rewrite;
