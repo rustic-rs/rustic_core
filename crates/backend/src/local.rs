@@ -321,15 +321,27 @@ impl ReadBackend for LocalBackend {
         let path = self.path.join(tpe.dirname());
 
         if tpe == FileType::Config {
-            if path.exists() {
-                return (
-                    vec![(Id::default(), {
-                        length(path.metadata(), "config", tpe).unwrap_or_default()
-                    })],
+            return match path.metadata() {
+                Ok(meta) => (
+                    vec![(
+                        Id::default(),
+                        length(Ok::<_, std::io::Error>(meta), "config", tpe).unwrap_or_default(),
+                    )],
                     Vec::new(),
-                );
-            }
-            return (Vec::new(), Vec::new());
+                ),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+                Err(err) => (
+                    Vec::new(),
+                    vec![
+                        RusticError::with_source(
+                            ErrorKind::Backend,
+                            "Getting Metadata of type `{type}` failed in the backend. Please check if `{type}` exists.",
+                            err,
+                        )
+                        .attach_context("type", tpe.to_string()),
+                    ],
+                ),
+            };
         }
 
         let mut entries = Vec::new();
@@ -825,6 +837,20 @@ mod tests {
         assert!(list_with_size.is_err(), "got {list_with_size:?}");
         assert_eq!(listed, vec![(readable, 4)]);
         assert_eq!(errors.len(), 1, "got {errors:?}");
+    }
+
+    #[test]
+    fn config_whose_metadata_cannot_be_read_is_an_error() {
+        let repo = temp_repo("config-loop");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        // a link to itself: its metadata cannot be read (too many levels of links)
+        std::os::unix::fs::symlink("config", repo.join("config")).unwrap();
+
+        let list_with_size = backend.list_with_size(FileType::Config);
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
     }
 
     #[test]
