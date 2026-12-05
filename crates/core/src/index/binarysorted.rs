@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 
 use crate::{
-    blob::{BlobId, BlobLocation, BlobType, BlobTypeMap},
+    blob::{BlobId, BlobLocation, BlobType, BlobTypeMap, Initialize},
     index::{IndexEntry, ReadIndex},
     repofile::{
         indexfile::{IndexBlob, IndexPack},
@@ -40,10 +40,56 @@ pub(crate) enum EntriesVariants {
     FullEntries(Vec<SortedEntry>),
 }
 
+impl EntriesVariants {
+    fn reserve(&mut self, additional: usize) {
+        match self {
+            Self::None => {}
+            Self::Ids(ids) => ids.reserve(additional),
+            Self::FullEntries(entries) => entries.reserve(additional),
+        }
+    }
+
+    fn push(&mut self, entry: SortedEntry) {
+        match self {
+            Self::None => {}
+            Self::Ids(ids) => ids.push(entry.id),
+            Self::FullEntries(entries) => entries.push(entry),
+        }
+    }
+
+    fn sort_by_id(&mut self) {
+        match self {
+            Self::None => {}
+            Self::Ids(ids) => ids.par_sort_unstable(),
+            Self::FullEntries(entries) => entries.par_sort_unstable_by_key(|e| e.id),
+        }
+    }
+
+    fn find(&self, id: &BlobId) -> Option<&SortedEntry> {
+        let Self::FullEntries(entries) = self else {
+            return None;
+        };
+        entries
+            .binary_search_by_key(id, |e| e.id)
+            .ok()
+            .map(|index| &entries[index])
+    }
+
+    fn contains(&self, id: &BlobId) -> bool {
+        match self {
+            Self::FullEntries(entries) => entries.binary_search_by_key(id, |e| e.id).is_ok(),
+            Self::Ids(ids) => ids.binary_search(id).is_ok(),
+            Self::None => false,
+        }
+    }
+}
+
 #[derive(Default, Debug)]
 pub(crate) struct TypeIndexCollector {
     packs: Vec<(PackId, u32)>,
     entries: EntriesVariants,
+    marked_packs: Vec<(PackId, u32)>,
+    marked_entries: EntriesVariants,
     total_size: u64,
 }
 
@@ -61,6 +107,8 @@ pub struct PackIndexes {
 pub(crate) struct TypeIndex {
     packs: Vec<PackId>,
     entries: EntriesVariants,
+    marked_packs: Vec<PackId>,
+    marked_entries: EntriesVariants,
     total_size: u64,
 }
 
@@ -75,6 +123,8 @@ impl Index {
                 TypeIndex {
                     packs: Vec::new(),
                     entries: EntriesVariants::None,
+                    marked_packs: Vec::new(),
+                    marked_entries: EntriesVariants::None,
                     total_size: 0,
                 }
             } else {
@@ -87,16 +137,19 @@ impl Index {
 impl IndexCollector {
     #[must_use]
     pub fn new(tpe: IndexType) -> Self {
-        let mut collector = Self::default();
-
-        collector.0[BlobType::Tree].entries = EntriesVariants::FullEntries(Vec::new());
-        collector.0[BlobType::Data].entries = match tpe {
-            IndexType::OnlyTrees => EntriesVariants::None,
-            IndexType::DataIds => EntriesVariants::Ids(Vec::new()),
-            IndexType::Full => EntriesVariants::FullEntries(Vec::new()),
+        let empty_entries = |blob_type| match (blob_type, tpe) {
+            (BlobType::Tree, _) | (BlobType::Data, IndexType::Full) => {
+                EntriesVariants::FullEntries(Vec::new())
+            }
+            (BlobType::Data, IndexType::DataIds) => EntriesVariants::Ids(Vec::new()),
+            (BlobType::Data, IndexType::OnlyTrees) => EntriesVariants::None,
         };
 
-        collector
+        Self(BlobTypeMap::init(|blob_type| TypeIndexCollector {
+            entries: empty_entries(blob_type),
+            marked_entries: empty_entries(blob_type),
+            ..Default::default()
+        }))
     }
 
     #[must_use]
@@ -108,16 +161,14 @@ impl IndexCollector {
     #[must_use]
     pub fn into_index(self) -> Index {
         Index(self.0.map(|_, mut tc| {
-            match &mut tc.entries {
-                EntriesVariants::None => {}
-                EntriesVariants::Ids(ids) => ids.par_sort_unstable(),
-                EntriesVariants::FullEntries(entries) => entries.par_sort_unstable_by_key(|e| e.id),
-            }
+            tc.entries.sort_by_id();
+            tc.marked_entries.sort_by_id();
 
-            let packs = tc.packs.into_iter().map(|(id, _)| id).collect();
             TypeIndex {
-                packs,
+                packs: tc.packs.into_iter().map(|(id, _)| id).collect(),
                 entries: tc.entries,
+                marked_packs: tc.marked_packs.into_iter().map(|(id, _)| id).collect(),
+                marked_entries: tc.marked_entries,
                 total_size: tc.total_size,
             }
         }))
@@ -130,33 +181,26 @@ impl Extend<IndexPack> for IndexCollector {
         T: IntoIterator<Item = IndexPack>,
     {
         for p in iter {
-            let len = p.blobs.len();
-            let blob_type = p.blob_type();
             let size = p.pack_size();
+            let tc = &mut self.0[p.blob_type()];
+            tc.total_size += u64::from(size);
 
-            let idx = u32::try_from(self.0[blob_type].packs.len())
-                .expect("pack count doesn't fit into u32");
-            self.0[blob_type].packs.push((p.id, size));
+            let (packs, entries) = if p.has_mark() {
+                (&mut tc.marked_packs, &mut tc.marked_entries)
+            } else {
+                (&mut tc.packs, &mut tc.entries)
+            };
 
-            self.0[blob_type].total_size += u64::from(size);
+            let pack_idx = u32::try_from(packs.len()).expect("pack count doesn't fit into u32");
+            packs.push((p.id, size));
 
-            match &mut self.0[blob_type].entries {
-                EntriesVariants::None => {}
-                EntriesVariants::Ids(idents) => idents.reserve(len),
-                EntriesVariants::FullEntries(entries) => entries.reserve(len),
-            }
-
+            entries.reserve(p.blobs.len());
             for blob in &p.blobs {
-                let be = SortedEntry {
+                entries.push(SortedEntry {
                     id: blob.id,
-                    pack_idx: idx,
+                    pack_idx,
                     location: blob.location,
-                };
-                match &mut self.0[blob_type].entries {
-                    EntriesVariants::None => {}
-                    EntriesVariants::Ids(idents) => idents.push(blob.id),
-                    EntriesVariants::FullEntries(entries) => entries.push(be),
-                }
+                });
             }
         }
     }
@@ -229,19 +273,16 @@ impl IntoIterator for Index {
 
 impl ReadIndex for Index {
     fn get_id(&self, blob_type: BlobType, id: &BlobId) -> Option<IndexEntry> {
-        let EntriesVariants::FullEntries(vec) = &self.0[blob_type].entries else {
-            // get_id() only gives results if index contains full entries
-            return None;
+        let tc = &self.0[blob_type];
+        let entry_in = |packs: &[PackId], entries: &EntriesVariants| {
+            entries.find(id).map(|entry| IndexEntry {
+                blob_type,
+                pack: packs[entry.pack_idx as usize],
+                location: entry.location,
+            })
         };
 
-        vec.binary_search_by_key(id, |e| e.id).ok().map(|index| {
-            let be = &vec[index];
-            IndexEntry {
-                blob_type,
-                pack: self.0[blob_type].packs[be.pack_idx as usize],
-                location: be.location,
-            }
-        })
+        entry_in(&tc.packs, &tc.entries).or_else(|| entry_in(&tc.marked_packs, &tc.marked_entries))
     }
 
     fn total_size(&self, blob_type: BlobType) -> u64 {
@@ -249,14 +290,7 @@ impl ReadIndex for Index {
     }
 
     fn has(&self, blob_type: BlobType, id: &BlobId) -> bool {
-        match &self.0[blob_type].entries {
-            EntriesVariants::FullEntries(entries) => {
-                entries.binary_search_by_key(id, |e| e.id).is_ok()
-            }
-            EntriesVariants::Ids(ids) => ids.binary_search(id).is_ok(),
-            // has() only gives results if index contains full entries or ids
-            EntriesVariants::None => false,
-        }
+        self.0[blob_type].entries.contains(id)
     }
 }
 
@@ -326,6 +360,37 @@ mod tests {
         let mut collector = IndexCollector::new(it);
         collector.extend(index.packs);
         collector.into_index()
+    }
+
+    #[test]
+    fn blobs_of_marked_packs_are_found_but_not_reused() -> RusticResult<()> {
+        let mut index_file: IndexFile = serde_json::from_str(JSON_INDEX).unwrap();
+        index_file.packs_to_delete = index_file.packs.split_off(1);
+        let mut collector = IndexCollector::new(IndexType::Full);
+        collector.extend(index_file.all_packs());
+        let index = collector.into_index();
+
+        let live_pack: PackId =
+            "217f145b63fbc10267f5a686186689ea3389bed0d6a54b50ffc84d71f99eb7fa".parse()?;
+        let live_blob =
+            "fac5e908151e565267570108127b96e6bae22bcdda1d3d867f63ed1555fc8aef".parse()?;
+        assert!(index.has(BlobType::Data, &live_blob));
+        assert_eq!(
+            index.get_id(BlobType::Data, &live_blob).map(|e| e.pack),
+            Some(live_pack)
+        );
+
+        let marked_blob =
+            "620b2cef43d4c7aab3d7c911a3c0e872d2e0e70f170201002b8af8fb98c59da5".parse()?;
+        assert!(!index.has(BlobType::Data, &marked_blob));
+        assert_eq!(
+            index.get_id(BlobType::Data, &marked_blob).map(|e| e.pack),
+            Some("3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc".parse()?)
+        );
+
+        let iterated: Vec<_> = index.into_iter().map(|p| p.id).collect();
+        assert_eq!(iterated, vec![live_pack]);
+        Ok(())
     }
 
     #[test]
