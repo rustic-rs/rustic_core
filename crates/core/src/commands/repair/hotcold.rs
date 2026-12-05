@@ -139,13 +139,11 @@ pub(crate) fn get_missing_files<S>(
     };
 
     let p = repo.progress_spinner(&format!("listing hot {file_type:?} files..."));
-    let hot_files: BTreeMap<_, _> = repo_hot.list_with_size(file_type)?.into_iter().collect();
+    let hot_files: BTreeMap<_, _> = list_files(repo_hot, file_type, "hot").into_iter().collect();
     p.finish();
 
     let p = repo.progress_spinner(&format!("listing cold {file_type:?} files..."));
-    let cold_files: BTreeMap<_, _> = repo
-        .be_cold
-        .list_with_size(file_type)?
+    let cold_files: BTreeMap<_, _> = list_files(&repo.be_cold, file_type, "cold")
         .into_iter()
         .collect();
     p.finish();
@@ -178,4 +176,19 @@ pub(crate) fn get_missing_files<S>(
     let (cold_only, cold_only_size) = retain(cold_files);
     let (hot_only, hot_only_size) = retain(hot_files);
     Ok((cold_only, cold_only_size, hot_only, hot_only_size))
+}
+
+/// List the files of one part of a hot/cold repository.
+///
+/// A listing error is logged as a warning and the files which could be listed are returned.
+/// A file which exists but is missing in the list may be copied again, which does no harm.
+fn list_files(be: &impl ReadBackend, file_type: FileType, part: &str) -> Vec<(Id, u32)> {
+    let (list, errors) = be.list_with_size_and_errors(file_type);
+    for err in errors {
+        warn!(
+            "error listing {part} {file_type:?} files (-> using the files which could be listed): {}",
+            err.display_log()
+        );
+    }
+    list
 }

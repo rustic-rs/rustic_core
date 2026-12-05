@@ -50,7 +50,7 @@ pub(crate) fn repair_index<S: Open>(
     }
 
     let be = repo.dbe();
-    let mut checker = PackChecker::new(repo)?;
+    let mut checker = PackChecker::new(repo, true)?;
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
@@ -107,15 +107,31 @@ pub(crate) fn repair_index<S: Open>(
 
 struct PackChecker {
     packs: HashMap<PackId, u32>,
+    /// whether all packs could be listed
+    listing_complete: bool,
     packs_to_read: Vec<(PackId, Option<u32>, u32)>,
 }
 
 impl PackChecker {
-    fn new<S: Open>(repo: &Repository<S>) -> RusticResult<Self> {
+    /// Creates a new `PackChecker` from the listed packs.
+    ///
+    /// If `lenient` is set, a listing error is logged as a warning, and packs which are not
+    /// listed are kept in the index. Otherwise, a listing error is returned.
+    fn new<S: Open>(repo: &Repository<S>, lenient: bool) -> RusticResult<Self> {
         let be = repo.dbe();
         let p = repo.progress_spinner("listing packs...");
-        let packs: HashMap<_, _> = be
-            .list_with_size(FileType::Pack)?
+        let (list, errors) = if lenient {
+            be.list_with_size_and_errors(FileType::Pack)
+        } else {
+            (be.list_with_size(FileType::Pack)?, Vec::new())
+        };
+        for err in &errors {
+            warn!(
+                "error listing packs (-> keeping packs which are not listed in the index): {}",
+                err.display_log()
+            );
+        }
+        let packs: HashMap<_, _> = list
             .into_iter()
             .map(|(id, size)| (PackId::from(id), size))
             .collect();
@@ -123,6 +139,7 @@ impl PackChecker {
 
         Ok(Self {
             packs,
+            listing_complete: errors.is_empty(),
             packs_to_read: Vec::new(),
         })
     }
@@ -134,6 +151,10 @@ impl PackChecker {
             let index_size = p.pack_size();
             let id = p.id;
             match self.packs.remove(&id) {
+                None if !self.listing_complete => {
+                    // the pack may exist in a part of the repository which could not be listed => keep it
+                    new_index.add(p);
+                }
                 None => {
                     // this pack either does not exist or was already indexed in another index file => remove from index!
                     debug!("removing non-existing pack {id} from index");
@@ -175,7 +196,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
     repo: &Repository<S>,
     mut collector: IndexCollector,
 ) -> RusticResult<GlobalIndex> {
-    let mut checker = PackChecker::new(repo)?;
+    let mut checker = PackChecker::new(repo, false)?;
     let be = repo.dbe();
 
     let p = repo.progress_counter("reading index...");
@@ -208,4 +229,41 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::Id;
+
+    fn checker(listing_complete: bool) -> PackChecker {
+        PackChecker {
+            packs: HashMap::new(),
+            listing_complete,
+            packs_to_read: Vec::new(),
+        }
+    }
+
+    fn index_with_one_pack() -> IndexFile {
+        let mut index = IndexFile::default();
+        index.add(IndexPack {
+            id: PackId::from(Id::random()),
+            ..Default::default()
+        });
+        index
+    }
+
+    #[test]
+    fn unlisted_pack_is_removed_if_listing_is_complete() {
+        let (new_index, changed) = checker(true).check_pack(index_with_one_pack(), false);
+        assert!(changed);
+        assert!(new_index.is_empty());
+    }
+
+    #[test]
+    fn unlisted_pack_is_kept_if_listing_is_incomplete() {
+        let (new_index, changed) = checker(false).check_pack(index_with_one_pack(), false);
+        assert!(!changed);
+        assert_eq!(new_index.len(), 1);
+    }
 }
