@@ -139,13 +139,11 @@ pub(crate) fn get_missing_files<S>(
     };
 
     let p = repo.progress_spinner(&format!("listing hot {file_type:?} files..."));
-    let hot_files: BTreeMap<_, _> = list_files(repo_hot, file_type, "hot").into_iter().collect();
+    let (hot_files, hot_complete) = list_files(repo_hot, file_type, "hot");
     p.finish();
 
     let p = repo.progress_spinner(&format!("listing cold {file_type:?} files..."));
-    let cold_files: BTreeMap<_, _> = list_files(&repo.be_cold, file_type, "cold")
-        .into_iter()
-        .collect();
+    let (cold_files, cold_complete) = list_files(&repo.be_cold, file_type, "cold");
     p.finish();
 
     let common: BTreeSet<_> = hot_files
@@ -173,22 +171,68 @@ pub(crate) fn get_missing_files<S>(
         (only, retain_size)
     };
 
-    let (cold_only, cold_only_size) = retain(cold_files);
-    let (hot_only, hot_only_size) = retain(hot_files);
+    // a file is only missing in a part which could be listed completely
+    let (cold_only, cold_only_size) = if hot_complete {
+        retain(cold_files)
+    } else {
+        (Vec::new(), 0)
+    };
+    let (hot_only, hot_only_size) = if cold_complete {
+        retain(hot_files)
+    } else {
+        (Vec::new(), 0)
+    };
     Ok((cold_only, cold_only_size, hot_only, hot_only_size))
 }
 
 /// List the files of one part of a hot/cold repository.
 ///
-/// A listing error is logged as a warning and the files which could be listed are returned.
-/// A file which exists but is missing in the list may be copied again, which does no harm.
-fn list_files(be: &impl ReadBackend, file_type: FileType, part: &str) -> Vec<(Id, u32)> {
+/// A listing error is logged as a warning. Returns the files which could be listed and
+/// whether the listing is complete.
+fn list_files(be: &impl ReadBackend, file_type: FileType, part: &str) -> (BTreeMap<Id, u32>, bool) {
     let (list, errors) = be.list_with_size_and_errors(file_type);
-    for err in errors {
+    for err in &errors {
         warn!(
-            "error listing {part} {file_type:?} files (-> using the files which could be listed): {}",
+            "error listing {part} {file_type:?} files (-> not copying {file_type:?} files to the {part} part): {}",
             err.display_log()
         );
     }
-    list
+    (list.into_iter().collect(), errors.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::{RepositoryBackends, RepositoryOptions, backend::MockBackend};
+
+    fn backend(listed: Vec<(Id, u32)>, listing_fails: bool) -> Arc<dyn WriteBackend> {
+        let mut be = MockBackend::new();
+        let _ = be.expect_location().returning(|| "test".to_string());
+        let _ = be.expect_list_with_size_and_errors().returning(move |_| {
+            let errors = if listing_fails {
+                vec![RusticError::new(ErrorKind::Backend, "listing failed")]
+            } else {
+                Vec::new()
+            };
+            (listed.clone(), errors)
+        });
+        Arc::new(be)
+    }
+
+    #[test]
+    fn nothing_is_copied_to_a_part_which_could_not_be_listed() {
+        let (cold_file, hot_file) = (Id::random(), Id::random());
+        let be = RepositoryBackends::new(
+            backend(vec![(cold_file, 1)], false),
+            Some(backend(vec![(hot_file, 2)], true)),
+        );
+        let repo = Repository::new(&RepositoryOptions::default(), &be).unwrap();
+
+        let (missing_hot, _, missing_cold, _) =
+            get_missing_files(&repo, FileType::Snapshot, |_| true).unwrap();
+        assert_eq!(missing_hot, Vec::<Id>::new());
+        assert_eq!(missing_cold, vec![hot_file]);
+    }
 }
