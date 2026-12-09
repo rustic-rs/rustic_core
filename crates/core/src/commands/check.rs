@@ -235,7 +235,8 @@ pub(crate) fn check_repository<S: Open>(
     let be = repo.dbe();
     let cache = repo.cache();
     let hot_be = &repo.be_hot;
-    let raw_be = repo.dbe();
+    // the repository without the cache, so the cache is compared with the repository, not itself
+    let raw_be = repo.be_uncached();
     let collector = CheckResultsCollector::default().log(true);
     if !opts.trust_cache
         && let Some(cache) = &cache
