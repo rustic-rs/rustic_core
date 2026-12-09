@@ -13,7 +13,7 @@ use derive_more::Add;
 use derive_setters::Setters;
 use enumset::{EnumSet, EnumSetType};
 use itertools::Itertools;
-use jiff::{Span, Timestamp, Zoned};
+use jiff::{Span, Timestamp, ZonedDateTime};
 use log::info;
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
@@ -539,7 +539,7 @@ enum RepackReason {
 #[derive(Debug)]
 pub struct PrunePlan {
     /// The time the plan was created
-    time: Zoned,
+    time: ZonedDateTime,
     /// The ids of the blobs which are used
     used_ids: BTreeMap<BlobId, u8>,
     /// The ids of the existing packs
@@ -614,7 +614,7 @@ impl PrunePlan {
         });
 
         Self {
-            time: Zoned::now(),
+            time: ZonedDateTime::now(),
             used_ids,
             existing_packs,
             repack_candidates: Vec::new(),
