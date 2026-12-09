@@ -33,6 +33,33 @@ impl<T: DecryptWriteBackend + DecryptReadBackend> DecryptFullBackend for T {}
 
 type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<(Id, F)>>>;
 
+/// Checks that a repository file's stored bytes hash to the id it was read under.
+///
+/// Every repository file except `config` is named by the SHA-256 hash of its stored bytes. Its MAC
+/// only proves the repository's key wrote it, so another valid file of the same repository stored
+/// under this name, by a storage or sync fault, would otherwise be read as the requested one.
+///
+/// # Errors
+///
+/// * If the hash of `data` is not `id`, as a verification error with code `C004`.
+pub(crate) fn verify_file_id(tpe: FileType, id: &Id, data: &[u8]) -> RusticResult<()> {
+    if tpe == FileType::Config {
+        return Ok(());
+    }
+    let computed = hash(data);
+    if computed == *id {
+        return Ok(());
+    }
+    Err(RusticError::new(
+        ErrorKind::Verification,
+        "Verification failed: the content of {tpe}:{id} does not match its id (computed hash: {computed}). The file may be corrupted or misplaced. Please check the backend and run `rustic check`.",
+    )
+    .attach_context("tpe", tpe.to_string())
+    .attach_context("id", id.to_string())
+    .attach_context("computed", computed.to_string())
+    .attach_error_code("C004"))
+}
+
 pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Decrypts the given data.
     ///
@@ -616,7 +643,9 @@ impl<C: CryptoKey> DecryptReadBackend for DecryptBackend<C> {
     /// * If the backend does not support decryption.
     /// * If the data could not be decoded.
     fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        self.decrypt_file(&self.read_full(tpe, id)?)
+        let data = self.read_full(tpe, id)?;
+        verify_file_id(tpe, id, &data)?;
+        self.decrypt_file(&data)
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Cryptography,
@@ -766,6 +795,49 @@ mod tests {
         data_encrypted[5] = !data_encrypted[5];
         // will be detected
         assert!(be.very_data(&data_encrypted, ul, data).is_err());
+        Ok(())
+    }
+
+    /// A backend that serves `stored` for every file it is asked for.
+    fn serving(stored: &Bytes, key: Key) -> DecryptBackend<Key> {
+        let stored = stored.clone();
+        let mut back = MockBackend::new();
+        let _ = back
+            .expect_read_full()
+            .returning(move |_, _| Ok(stored.clone()));
+        DecryptBackend::new(Arc::new(back), key)
+    }
+
+    #[test]
+    fn read_encrypted_full_accepts_a_file_under_its_own_id() -> Result<()> {
+        let key = Key::new();
+        let stored = Bytes::from(key.encrypt_data(b"{\"a\":1}")?);
+        let be = serving(&stored, key);
+        let data = be.read_encrypted_full(FileType::Snapshot, &hash(&stored))?;
+        assert_eq!(&data[..], b"{\"a\":1}");
+        Ok(())
+    }
+
+    #[test]
+    fn read_encrypted_full_refuses_a_file_under_another_id() -> Result<()> {
+        let key = Key::new();
+        let stored = Bytes::from(key.encrypt_data(b"{\"a\":1}")?);
+        let be = serving(&stored, key);
+        let other = hash(b"another file");
+        for tpe in [FileType::Snapshot, FileType::Index] {
+            let err = be.read_encrypted_full(tpe, &other).unwrap_err();
+            assert!(err.is_code("C004"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_encrypted_full_reads_the_config_under_its_fixed_id() -> Result<()> {
+        let key = Key::new();
+        let stored = Bytes::from(key.encrypt_data(b"{\"a\":1}")?);
+        let be = serving(&stored, key);
+        let data = be.read_encrypted_full(FileType::Config, &Id::default())?;
+        assert_eq!(&data[..], b"{\"a\":1}");
         Ok(())
     }
 }
