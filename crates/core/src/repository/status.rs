@@ -1,8 +1,10 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 
 use crate::{
     BlobId, RusticResult,
-    backend::{cache::Cache, decrypt::DecryptBackend},
+    backend::{WriteBackend, cache::Cache, decrypt::DecryptBackend},
     crypto::aespoly1305::Key,
     index::GlobalIndex,
     repofile::{ConfigFile, KeyId},
@@ -60,6 +62,8 @@ pub trait IndexedFull: IndexedIds {
 pub struct OpenStatus {
     /// The cache
     pub(super) cache: Option<Cache>,
+    /// The backend without the cache, which `check` compares the cache with
+    pub(super) be_uncached: Arc<dyn WriteBackend>,
     /// The [`DecryptBackend`]
     pub(super) dbe: DecryptBackend<Key>,
     /// The [`ConfigFile`]
