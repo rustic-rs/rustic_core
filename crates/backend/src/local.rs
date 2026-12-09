@@ -193,6 +193,30 @@ impl LocalBackend {
     }
 }
 
+/// Decides what an error met while walking a repository folder means for a listing.
+///
+/// `NotFound` means the folder or file is not there: a folder that does not exist is an empty
+/// listing (restic's local backend does the same), and a file that was removed while the
+/// listing ran (for example by a parallel `prune`) is left out.
+/// Any other error means the listing is incomplete and is returned: callers such as `prune`
+/// treat the listed files as the full set, so a silently shortened list is not safe.
+fn listing_error(tpe: FileType, err: walkdir::Error) -> Option<Box<RusticError>> {
+    if err
+        .io_error()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    {
+        return None;
+    }
+    Some(
+        RusticError::with_source(
+            ErrorKind::Backend,
+            "Listing `{type}` failed: the folder could not be read completely.",
+            err,
+        )
+        .attach_context("type", tpe.to_string()),
+    )
+}
+
 impl ReadBackend for LocalBackend {
     /// Returns the location of the backend.
     ///
@@ -209,37 +233,47 @@ impl ReadBackend for LocalBackend {
     ///
     /// * `tpe` - The type of the files to list.
     ///
+    /// # Errors
+    ///
+    /// * If the folder exists but could not be listed completely.
+    /// * If the metadata of the config file could not be read.
+    ///
     /// # Notes
     ///
     /// If the file type is `FileType::Config`, this will return a list with a single default id.
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
-            return Ok(if self.path.join("config").exists() {
-                vec![Id::default()]
-            } else {
-                Vec::new()
-            });
+            return match self.path.join("config").metadata() {
+                Ok(_) => Ok(vec![Id::default()]),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+                Err(err) => Err(RusticError::with_source(
+                    ErrorKind::Backend,
+                    "Getting Metadata of type `{type}` failed in the backend. Please check if `{type}` exists.",
+                    err,
+                )
+                .attach_context("type", tpe.to_string())),
+            };
         }
 
-        let walker = WalkDir::new(self.path.join(tpe.dirname()))
-            .into_iter()
-            .inspect(|r| {
-                if let Err(err) = r {
-                    error!("Error while listing files: {err:?}");
-                }
-            })
-            .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
-                if !entry.file_type().is_file() {
-                    return None;
-                }
-                let name = entry.file_name().to_string_lossy();
-                Id::parse_some(&name, tpe)
-            });
-        Ok(walker.collect())
+        let mut ids = Vec::new();
+        for r in WalkDir::new(self.path.join(tpe.dirname())) {
+            let entry = match r {
+                Ok(entry) => entry,
+                Err(err) => match listing_error(tpe, err) {
+                    Some(err) => return Err(err),
+                    None => continue,
+                },
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if let Some(id) = Id::parse_some(&name, tpe) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Lists all files with their size of the given type.
@@ -250,10 +284,28 @@ impl ReadBackend for LocalBackend {
     ///
     /// # Errors
     ///
-    /// * If the metadata of the file could not be queried.
-    /// * If the length of the file could not be converted to u32.
-    /// * If the metadata of the file could not be queried.
+    /// * If the folder exists but could not be listed completely.
+    /// * If the metadata of a listed file could not be queried.
+    ///
+    /// # Notes
+    ///
+    /// A file that no longer exists when its metadata is queried is left out.
+    /// A file whose length does not fit in u32 is logged and left out.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        let (entries, errors) = self.list_with_size_and_errors(tpe);
+        errors.into_iter().next().map_or(Ok(entries), Err)
+    }
+
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// The listing goes on after an error, so the files of the readable folders are returned
+    /// together with one error for each folder or file that could not be read.
+    /// Files are left out for the same reasons as in `list_with_size`.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
         fn length<E: Debug>(
             meta: Result<Metadata, E>,
             file_name: &str,
@@ -275,29 +327,60 @@ impl ReadBackend for LocalBackend {
         let path = self.path.join(tpe.dirname());
 
         if tpe == FileType::Config {
-            if path.exists() {
-                return Ok(vec![(Id::default(), {
-                    length(path.metadata(), "config", tpe).unwrap_or_default()
-                })]);
-            }
-            return Ok(Vec::new());
+            return match path.metadata() {
+                Ok(meta) => (
+                    vec![(
+                        Id::default(),
+                        length(Ok::<_, std::io::Error>(meta), "config", tpe).unwrap_or_default(),
+                    )],
+                    Vec::new(),
+                ),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
+                Err(err) => (
+                    Vec::new(),
+                    vec![
+                        RusticError::with_source(
+                            ErrorKind::Backend,
+                            "Getting Metadata of type `{type}` failed in the backend. Please check if `{type}` exists.",
+                            err,
+                        )
+                        .attach_context("type", tpe.to_string()),
+                    ],
+                ),
+            };
         }
 
-        let walker = WalkDir::new(path).into_iter().filter_map(|r| {
-            let entry = r
-                .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                .ok()?;
+        let mut entries = Vec::new();
+        let mut errors = Vec::new();
+        for r in WalkDir::new(path) {
+            let entry = match r {
+                Ok(entry) => entry,
+                Err(err) => {
+                    errors.extend(listing_error(tpe, err));
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
-                return None;
+                continue;
             }
             let name = entry.file_name().to_string_lossy();
-            let id = Id::parse_some(&name, tpe)?;
-            let length = length(entry.metadata(), &name, tpe)?;
+            let Some(id) = Id::parse_some(&name, tpe) else {
+                continue;
+            };
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(err) => {
+                    // no error if the file was removed after the folder was read
+                    errors.extend(listing_error(tpe, err));
+                    continue;
+                }
+            };
+            if let Some(length) = length(Ok::<_, walkdir::Error>(metadata), &name, tpe) {
+                entries.push((id, length));
+            }
+        }
 
-            Some((id, length))
-        });
-
-        Ok(walker.collect())
+        (entries, errors)
     }
 
     /// Reads full data of the given file.
@@ -622,7 +705,7 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use rustic_core::{FileType, Id, WriteBackend};
+    use rustic_core::{FileType, Id, ReadBackend, WriteBackend};
 
     use super::LocalBackend;
 
@@ -671,5 +754,140 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    fn temp_repo(name: &str) -> std::path::PathBuf {
+        env::temp_dir().join(format!(
+            "rustic-local-backend-{name}-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn listing_an_unreadable_folder_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("unreadable");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        backend
+            .write_bytes(
+                FileType::Snapshot,
+                &Id::random(),
+                false,
+                Bytes::from_static(b"snapshot").into(),
+            )
+            .unwrap();
+        assert_eq!(backend.list(FileType::Snapshot).unwrap().len(), 1);
+
+        let snapshots = repo.join("snapshots");
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o000)).unwrap();
+        // A process that can read the folder anyway (root) cannot test this.
+        let still_readable = fs::read_dir(&snapshots).is_ok();
+        let list = backend.list(FileType::Snapshot);
+        let list_with_size = backend.list_with_size(FileType::Snapshot);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Snapshot);
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+        if still_readable {
+            return;
+        }
+
+        assert!(list.is_err(), "got {list:?}");
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1, "got {errors:?}");
+    }
+
+    #[test]
+    fn listing_with_errors_returns_the_readable_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = temp_repo("partly-unreadable");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        // three packs in three `data/` sub-folders; two of them are made unreadable, so a
+        // listing that stops at its first error is caught whatever the order of the folders
+        let mut ids: Vec<Id> = Vec::new();
+        while ids.len() < 3 {
+            let id = Id::random();
+            if ids
+                .iter()
+                .all(|other| other.to_hex().as_str()[..2] != id.to_hex().as_str()[..2])
+            {
+                ids.push(id);
+            }
+        }
+        for id in &ids {
+            backend
+                .write_bytes(
+                    FileType::Pack,
+                    id,
+                    false,
+                    Bytes::from_static(b"pack").into(),
+                )
+                .unwrap();
+        }
+
+        let folders: Vec<_> = ids[1..]
+            .iter()
+            .map(|id| repo.join("data").join(&id.to_hex().as_str()[..2]))
+            .collect();
+        for folder in &folders {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        // A process that can read the folders anyway (root) cannot test this.
+        let still_readable = fs::read_dir(&folders[0]).is_ok();
+        let list_with_size = backend.list_with_size(FileType::Pack);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Pack);
+        for folder in &folders {
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        fs::remove_dir_all(&repo).unwrap();
+        if still_readable {
+            return;
+        }
+
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, vec![(ids[0], 4)]);
+        assert_eq!(errors.len(), 2, "got {errors:?}");
+    }
+
+    #[test]
+    fn config_whose_metadata_cannot_be_read_is_an_error() {
+        let repo = temp_repo("config-loop");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        // a link to itself: its metadata cannot be read (too many levels of links)
+        std::os::unix::fs::symlink("config", repo.join("config")).unwrap();
+
+        let list = backend.list(FileType::Config);
+        let list_with_size = backend.list_with_size(FileType::Config);
+        let (listed, errors) = backend.list_with_size_and_errors(FileType::Config);
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert!(list.is_err(), "got {list:?}");
+        assert!(list_with_size.is_err(), "got {list_with_size:?}");
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1, "got {errors:?}");
+    }
+
+    #[test]
+    fn listing_a_missing_folder_is_empty() {
+        let repo = temp_repo("missing");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        fs::remove_dir(repo.join("snapshots")).unwrap();
+
+        let list = backend.list(FileType::Snapshot);
+        let list_with_size = backend.list_with_size(FileType::Snapshot);
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert_eq!(list.unwrap(), Vec::<Id>::new());
+        assert_eq!(list_with_size.unwrap(), Vec::<(Id, u32)>::new());
     }
 }

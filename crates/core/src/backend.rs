@@ -23,7 +23,7 @@ use serde_derive::{Deserialize, Serialize};
 
 use crate::{
     backend::node::{Metadata, Node, NodeType},
-    error::RusticResult,
+    error::{RusticError, RusticResult},
     id::Id,
 };
 
@@ -104,6 +104,27 @@ pub trait ReadBackend: Send + Sync + 'static {
     ///
     /// * If the files could not be listed.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>>;
+
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// Unlike [`ReadBackend::list_with_size`], this returns the files that could be listed
+    /// together with the listing errors. If there are errors, the list may be incomplete.
+    /// Use it only where an incomplete list is safe, for example to show what is there.
+    /// Callers that take the list as the full set of files (like `prune`) must use
+    /// [`ReadBackend::list_with_size`].
+    ///
+    /// The default implementation calls [`ReadBackend::list_with_size`], so it returns
+    /// either all files or no file and the error.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        match self.list_with_size(tpe) {
+            Ok(list) => (list, Vec::new()),
+            Err(err) => (Vec::new(), vec![err]),
+        }
+    }
 
     /// Lists all files of the given type.
     ///
@@ -404,6 +425,8 @@ mock! {
     impl ReadBackend for Backend{
         fn location(&self) -> String;
         fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>>;
+        #[allow(clippy::vec_box)] // as in `ReadBackend`
+        fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>);
         fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes>;
         fn read_partial(
             &self,
@@ -447,6 +470,9 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     }
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         self.deref().list_with_size(tpe)
+    }
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        self.deref().list_with_size_and_errors(tpe)
     }
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         self.deref().list(tpe)

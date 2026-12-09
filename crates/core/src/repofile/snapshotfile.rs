@@ -923,6 +923,30 @@ impl SnapshotFile {
         Self::fill_missing(be, current, &ids, filter, p)
     }
 
+    /// Like [`SnapshotFile::update_from_backend`], but if the snapshots could not be listed
+    /// completely, each listing error is logged as a warning and the snapshots which could be
+    /// listed are returned.
+    pub(crate) fn update_from_backend_lenient<B, F>(
+        be: &B,
+        current: Vec<Self>,
+        filter: F,
+        p: &Progress,
+    ) -> RusticResult<Vec<Self>>
+    where
+        B: DecryptReadBackend,
+        F: FnMut(&Self) -> bool,
+    {
+        let (list, errors) = be.list_with_size_and_errors(FileType::Snapshot);
+        for err in errors {
+            warn!(
+                "error listing snapshots (-> showing the snapshots which could be listed): {}",
+                err.display_log()
+            );
+        }
+        let ids: Vec<_> = list.into_iter().map(|(id, _)| id).collect();
+        Self::fill_missing(be, current, &ids, filter, p)
+    }
+
     /// Add tag lists to snapshot.
     ///
     /// # Arguments
