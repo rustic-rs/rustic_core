@@ -1047,6 +1047,7 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
             let data = self
                 .be_src
                 .read_encrypted_from_partial(slice, blob.uncompressed_length)?;
+            blob_id.verify(&data)?;
 
             self.packer.add(data, blob_id).map_err(|err| {
                 RusticError::with_source(

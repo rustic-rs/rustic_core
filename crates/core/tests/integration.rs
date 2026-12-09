@@ -25,6 +25,7 @@
 mod integration {
     mod append_only;
     mod backup;
+    mod blob_ids;
     mod check;
     mod chunker;
     mod copy;

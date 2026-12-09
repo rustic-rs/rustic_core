@@ -63,7 +63,8 @@ pub(crate) fn dump<S: IndexedFull>(
     scope(|s| -> RusticResult<()> {
         index_entries
             .iter()
-            .parallel_map_scoped(s, |ie| ie.read_data(be))
+            .zip(content)
+            .parallel_map_scoped(s, |(ie, id)| ie.read_data(be, &BlobId::from(**id)))
             .try_for_each(|res| write_blob(w, &res?))
     })
 }
