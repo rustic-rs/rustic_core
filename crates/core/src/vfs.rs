@@ -58,7 +58,7 @@ enum VfsTree {
     /// A symlink to the given link target
     Link(OsString),
     /// A repository tree; id of the tree
-    RusticTree(TreeId),
+    RusticTree(TreeId, Option<jiff::Timestamp>),
     /// A purely virtual tree containing subtrees
     VirtualTree(BTreeMap<OsString, Self>),
 }
@@ -69,7 +69,7 @@ enum VfsPath<'a> {
     /// Path is the given symlink
     Link(&'a OsString),
     /// Path is within repository, give the tree [`Id`] and remaining path.
-    RusticPath(&'a TreeId, PathBuf),
+    RusticPath(&'a TreeId, PathBuf, Option<jiff::Timestamp>),
     /// Path is the given virtual tree
     VirtualTree(&'a BTreeMap<OsString, VfsTree>),
 }
@@ -143,9 +143,9 @@ impl VfsTree {
         let mut components = path.components();
         loop {
             match tree {
-                Self::RusticTree(id) => {
+                Self::RusticTree(id, time) => {
                     let path: PathBuf = components.collect();
-                    return Ok(VfsPath::RusticPath(id, path));
+                    return Ok(VfsPath::RusticPath(id, path, *time));
                 }
                 Self::VirtualTree(virtual_tree) => match components.next() {
                     Some(Component::Normal(name)) => {
@@ -199,7 +199,7 @@ impl Vfs {
     /// * If the node is not a directory
     #[must_use]
     pub fn from_dir_node(node: &Node) -> Self {
-        let tree = VfsTree::RusticTree(node.subtree.unwrap());
+        let tree = VfsTree::RusticTree(node.subtree.unwrap(), None);
         Self { tree }
     }
 
@@ -255,7 +255,7 @@ impl Vfs {
                 _ = dirs_for_link.insert(parent_path.clone(), filename.clone());
             }
             if matches!(latest_option, Latest::AsDir) {
-                _ = dirs_for_snap.insert(parent_path.clone(), snap.tree);
+                _ = dirs_for_snap.insert(parent_path.clone(), (snap.tree, snap.time.timestamp()));
             }
 
             // Create the entry, potentially as symlink if requested
@@ -278,17 +278,20 @@ impl Vfs {
                             })?;
                     }
                 } else {
-                    tree.add_tree(path, VfsTree::RusticTree(snap.tree))
-                        .map_err(|err| {
-                            RusticError::with_source(
-                                ErrorKind::Vfs,
-                                "Failed to add repository tree `{tree_id}` to root tree at `{path}`",
-                                err,
-                            )
-                            .attach_context("path", path.display().to_string())
-                            .attach_context("tree_id", snap.tree.to_string())
-                            .ask_report()
-                        })?;
+                    tree.add_tree(
+                        path,
+                        VfsTree::RusticTree(snap.tree, Some(snap.time.timestamp())),
+                    )
+                    .map_err(|err| {
+                        RusticError::with_source(
+                            ErrorKind::Vfs,
+                            "Failed to add repository tree `{tree_id}` to root tree at `{path}`",
+                            err,
+                        )
+                        .attach_context("path", path.display().to_string())
+                        .attach_context("tree_id", snap.tree.to_string())
+                        .ask_report()
+                    })?;
                 }
             }
             last_parent = parent_path;
@@ -319,10 +322,10 @@ impl Vfs {
                 }
             }
             Latest::AsDir => {
-                for (path, subtree) in dirs_for_snap {
+                for (path, (subtree, time)) in dirs_for_snap {
                     if let Some(mut path) = path {
                         path.push("latest");
-                        tree.add_tree(&path, VfsTree::RusticTree(subtree))
+                        tree.add_tree(&path, VfsTree::RusticTree(subtree, Some(time)))
                             .map_err(|err| {
                                 RusticError::with_source(
                                     ErrorKind::Vfs,
@@ -372,7 +375,15 @@ impl Vfs {
             .attach_context("path", path.display().to_string())
             .ask_report()
         })? {
-            VfsPath::RusticPath(tree_id, path) => Ok(repo.node_from_path(*tree_id, &path)?),
+            VfsPath::RusticPath(tree_id, path, time) => {
+                let mut node = repo.node_from_path(*tree_id, &path)?;
+                if path.as_os_str().is_empty()
+                    && let Some(time) = time
+                {
+                    node.meta.mtime = Some(time);
+                }
+                Ok(node)
+            }
             VfsPath::VirtualTree(_) => Ok(Node {
                 name: String::new(),
                 node_type: NodeType::Dir,
@@ -424,7 +435,7 @@ impl Vfs {
             .attach_context("path", path.display().to_string())
             .ask_report()
         })? {
-            VfsPath::RusticPath(tree_id, path) => {
+            VfsPath::RusticPath(tree_id, path, _) => {
                 let node = repo.node_from_path(*tree_id, &path)?;
                 if node.is_dir() {
                     let tree = repo.get_tree(&node.subtree.unwrap())?;
@@ -440,7 +451,11 @@ impl Vfs {
                         VfsTree::Link(target) => NodeType::from_link(Path::new(target)),
                         _ => NodeType::Dir,
                     };
-                    Node::new_node(name, node_type, Metadata::default())
+                    let mut meta = Metadata::default();
+                    if let VfsTree::RusticTree(_, time) = tree {
+                        meta.mtime = *time;
+                    }
+                    Node::new_node(name, node_type, meta)
                 })
                 .collect(),
             VfsPath::Link(str) => {
