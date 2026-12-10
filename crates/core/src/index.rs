@@ -1,6 +1,7 @@
 use std::{sync::Arc, thread::sleep, time::Duration};
 
 use bytes::Bytes;
+use log::warn;
 
 use crate::{
     backend::{FileType, decrypt::DecryptReadBackend},
@@ -56,15 +57,27 @@ impl IndexEntry {
     /// * If the blob could not be read or decrypted.
     /// * If the blob's content does not hash to `id`.
     pub fn read_data<B: DecryptReadBackend>(&self, be: &B, id: &BlobId) -> RusticResult<Bytes> {
-        let data = be.read_encrypted_partial(
-            FileType::Pack,
-            &self.pack,
-            self.blob_type.is_cacheable(),
-            self.location,
-        )?;
-        id.verify(&data)?;
-
-        Ok(data)
+        let cacheable = self.blob_type.is_cacheable();
+        let read = || -> RusticResult<Bytes> {
+            let data =
+                be.read_encrypted_partial(FileType::Pack, &self.pack, cacheable, self.location)?;
+            id.verify(&data)?;
+            Ok(data)
+        };
+        match read() {
+            // A blob that fails to read from a cached pack may be the cached copy's
+            // damage: the copy is dropped and the blob read from the backend once, as
+            // restic's `LoadBlob` forgets a cached pack and reads again.
+            Err(err) if cacheable && be.forget_cached(FileType::Pack, &self.pack) => {
+                warn!(
+                    "reading a blob from cached pack {} failed, reading it from the backend: {}",
+                    self.pack,
+                    err.display_log()
+                );
+                read()
+            }
+            result => result,
+        }
     }
 
     /// Get the length of the data described by the [`IndexEntry`]

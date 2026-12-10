@@ -195,6 +195,18 @@ pub trait ReadBackend: Send + Sync + 'static {
     fn warm_up(&self, _tpe: FileType, _id: &Id) -> RusticResult<()> {
         Ok(())
     }
+
+    /// Forgets a cached copy of the given file, so the next read takes it
+    /// from the repository, and says whether there was one. A backend
+    /// without a cache has none.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the file.
+    /// * `id` - The id of the file.
+    fn forget_cached(&self, _tpe: FileType, _id: &Id) -> bool {
+        false
+    }
 }
 
 /// Trait for Searching in a backend.
@@ -474,6 +486,9 @@ impl ReadBackend for Arc<dyn WriteBackend> {
     }
     fn warm_up(&self, tpe: FileType, id: &Id) -> RusticResult<()> {
         self.deref().warm_up(tpe, id)
+    }
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        self.deref().forget_cached(tpe, id)
     }
 }
 

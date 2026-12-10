@@ -208,6 +208,25 @@ impl ReadBackend for CachedBackend {
             self.be.read_partial(tpe, id, cacheable, offset, length)
         }
     }
+
+    /// Removes the cached copy of the given file, so the next read takes it
+    /// from the backend and caches it again, and says whether there was one.
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        let _guard = self.lock_pool.blocking_lock(*id);
+        if !self.cache.path(tpe, id).exists() {
+            return false;
+        }
+        match self.cache.remove(tpe, id) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(
+                    "Error in cache backend removing {tpe:?},{id}: {}",
+                    err.display_log()
+                );
+                false
+            }
+        }
+    }
     fn needs_warm_up(&self) -> bool {
         self.be.needs_warm_up()
     }
