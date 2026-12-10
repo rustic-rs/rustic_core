@@ -250,12 +250,19 @@ impl ReadBackend for RestBackend {
                     );
                 }
 
-                let list = self
+                let response = self
                     .client
                     .get(url.clone())
                     .header("Accept", "application/vnd.x.restic.rest.v2")
                     .send()
-                    .await?
+                    .await?;
+                // A server answers 404 for a folder it does not have, which holds
+                // nothing, as restic reads it and as the local backend reads a
+                // missing folder.
+                if response.status() == StatusCode::NOT_FOUND {
+                    return Ok(Vec::new());
+                }
+                let list = response
                     .error_for_status()?
                     .json::<Option<Vec<ListEntry>>>() // use Option to  handle null json value
                     .await?
