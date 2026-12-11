@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 
 use crate::{
     backend::{decrypt::DecryptWriteBackend, node::Node},
@@ -35,7 +35,7 @@ pub(crate) fn merge_snapshots<S: IndexedTree>(
     cmp: &impl Fn(&Node, &Node) -> Ordering,
     mut snap: SnapshotFile,
 ) -> RusticResult<SnapshotFile> {
-    let now = Zoned::now();
+    let now = ZonedDateTime::now();
 
     let paths = snapshots
         .iter()

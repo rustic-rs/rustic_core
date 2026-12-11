@@ -9,6 +9,7 @@ use std::{
 };
 
 use bytes::Bytes;
+#[allow(deprecated)] // is deprecated, but std::fs::set_times_nofollow needs MSRV 1.99.0
 use filetime::{FileTime, set_symlink_file_times};
 #[cfg(not(windows))]
 use log::warn;
@@ -21,6 +22,7 @@ use nix::{
     fcntl::{AT_FDCWD, AtFlags},
     unistd::{Gid, Uid, fchownat},
 };
+use same_file::is_same_file;
 
 #[cfg(not(windows))]
 use crate::backend::ignore::mapper::nix_mapper::map_mode_from_go;
@@ -63,6 +65,8 @@ mod helpers {
 pub enum LocalDestinationErrorKind {
     /// directory creation failed: `{0:?}`
     DirectoryCreationFailed(std::io::Error),
+    /// item path `{0:?}` contains invalid components or escapes destination
+    ItemPathEscapesDestination(PathBuf),
     /// file `{0:?}` should have a parent
     FileDoesNotHaveParent(PathBuf),
     #[cfg(any(
@@ -113,6 +117,8 @@ pub enum LocalDestinationErrorKind {
     FileRemovalFailed(std::io::Error),
     /// setting time metadata failed: `{0:?}`
     SettingTimeMetadataFailed(std::io::Error),
+    /// converting time  failed: `{0:?}`
+    ConvertTimeFailed(jiff::Error),
     /// opening file failed: `{0:?}`
     OpeningFileFailed(std::io::Error),
     /// setting file length failed: `{0:?}`
@@ -126,6 +132,9 @@ pub enum LocalDestinationErrorKind {
     /// setting file permissions failed: `{0:?}`
     #[cfg(not(windows))]
     SettingFilePermissionsFailed(std::io::Error),
+    /// refusing to set permissions through `{0:?}`: it is a symlink, but the node is not
+    #[cfg(not(windows))]
+    SymlinkInPlaceOfNode(PathBuf),
     /// failed to symlink target `{linktarget:?}` from `{filename:?}` with `{source:?}`
     #[cfg(not(windows))]
     SymlinkingFailed {
@@ -212,12 +221,29 @@ impl LocalDestination {
     ///
     /// * If the destination is a file, this will return the base path.
     /// * If the destination is a directory, this will return the base path joined with the item.
-    pub(crate) fn path(&self, item: impl AsRef<Path>) -> PathBuf {
+    pub(crate) fn path(&self, item: impl AsRef<Path>) -> LocalDestinationResult<PathBuf> {
+        let item = item.as_ref();
         if self.is_file {
-            self.path.clone()
-        } else {
-            self.path.join(item)
+            return Ok(self.path.clone());
         }
+
+        let mut res = self.path.clone();
+        for comp in item.components() {
+            match comp {
+                std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir => {
+                    return Err(LocalDestinationErrorKind::ItemPathEscapesDestination(
+                        item.to_path_buf(),
+                    ));
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(c) => {
+                    res.push(c);
+                }
+            }
+        }
+        Ok(res)
     }
 
     /// Remove the given directory (relative to the base path)
@@ -273,7 +299,7 @@ impl LocalDestination {
     ///
     /// This will create the directory structure recursively.
     pub(crate) fn create_dir(&self, item: impl AsRef<Path>) -> LocalDestinationResult<()> {
-        let dirname = self.path.join(item);
+        let dirname = self.path(item)?;
         fs::create_dir_all(dirname).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
         Ok(())
     }
@@ -293,13 +319,23 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         meta: &Metadata,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
         if let Some(mtime) = meta.mtime {
             let atime = meta.atime.unwrap_or(mtime);
+            #[allow(deprecated)]
+            // is deprecated, but std::fs::set_times_nofollow needs MSRV 1.99.0
             set_symlink_file_times(
                 filename,
-                FileTime::from_system_time(atime.into()),
-                FileTime::from_system_time(mtime.into()),
+                FileTime::from_system_time(
+                    atime
+                        .try_into()
+                        .map_err(LocalDestinationErrorKind::ConvertTimeFailed)?,
+                ),
+                FileTime::from_system_time(
+                    mtime
+                        .try_into()
+                        .map_err(LocalDestinationErrorKind::ConvertTimeFailed)?,
+                ),
             )
             .map_err(LocalDestinationErrorKind::SettingTimeMetadataFailed)?;
         }
@@ -348,7 +384,7 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         meta: &Metadata,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
 
         let user = meta.user.clone().and_then(helpers::uid_from_name);
         // use uid from user if valid, else from saved uid (if saved)
@@ -401,7 +437,7 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         meta: &Metadata,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
 
         let uid = meta.uid.map(Uid::from_raw);
         let gid = meta.gid.map(Gid::from_raw);
@@ -453,9 +489,15 @@ impl LocalDestination {
             return Ok(());
         }
 
-        let filename = self.path(item);
+        let filename = self.path(item)?;
 
         if let Some(mode) = node.meta.mode {
+            if fs::symlink_metadata(&filename)
+                .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?
+                .is_symlink()
+            {
+                return Err(LocalDestinationErrorKind::SymlinkInPlaceOfNode(filename));
+            }
             let mode = map_mode_from_go(mode);
             fs::set_permissions(filename, fs::Permissions::from_mode(mode))
                 .map_err(LocalDestinationErrorKind::SettingFilePermissionsFailed)?;
@@ -511,7 +553,7 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         extended_attributes: &[ExtendedAttribute],
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
         let mut done = vec![false; extended_attributes.len()];
 
         for curr_name in xattr::list(&filename).map_err(|err| {
@@ -591,7 +633,7 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         size: u64,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
         let dir = filename
             .parent()
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
@@ -651,7 +693,7 @@ impl LocalDestination {
         item: impl AsRef<Path>,
         node: &Node,
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
 
         match &node.node_type {
             NodeType::Symlink { .. } => {
@@ -751,7 +793,7 @@ impl LocalDestination {
         offset: u64,
         length: u64,
     ) -> LocalDestinationResult<Bytes> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
         let mut file =
             File::open(filename).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
         _ = file
@@ -784,7 +826,7 @@ impl LocalDestination {
     /// If a file exists and size matches, this returns a `File` open for reading.
     /// In all other cases, returns `None`
     pub fn get_matching_file(&self, item: impl AsRef<Path>, size: u64) -> Option<File> {
-        let filename = self.path(item);
+        let filename = self.path(item).ok()?;
         fs::symlink_metadata(&filename).map_or_else(
             |_| None,
             |meta| {
@@ -820,7 +862,7 @@ impl LocalDestination {
         offset: u64,
         data: &[u8],
     ) -> LocalDestinationResult<()> {
-        let filename = self.path(item);
+        let filename = self.path(item)?;
         let mut file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -837,6 +879,8 @@ impl LocalDestination {
 
     /// Create a hardlink `item` pointing to `source_item`, both relative to the base path.
     ///
+    /// An entry that already exists at `item` is replaced, unless it already is that hardlink.
+    ///
     /// # Arguments
     ///
     /// * `source_item` - The already-restored file to link to
@@ -852,19 +896,155 @@ impl LocalDestination {
         source_item: impl AsRef<Path>,
         item: impl AsRef<Path>,
     ) -> LocalDestinationResult<()> {
-        let source_path = self.path(source_item);
-        let filename = self.path(item);
+        let source_path = self.path(source_item)?;
+        let filename = self.path(item)?;
         let dir = filename
             .parent()
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
-        fs::hard_link(&source_path, &filename).map_err(|err| {
+        link_over_existing(&source_path, &filename).map_err(|err| {
             LocalDestinationErrorKind::HardLinkingFailed {
                 source_path,
                 filename,
                 source: err,
             }
         })?;
+        Ok(())
+    }
+}
+
+/// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
+///
+/// # Arguments
+///
+/// * `source` - The file to link to
+/// * `filename` - The path of the hardlink
+///
+/// # Errors
+///
+/// * If `filename` could not be inspected, removed or linked.
+fn link_over_existing(source: &Path, filename: &Path) -> std::io::Result<()> {
+    match fs::hard_link(source, filename) {
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let is_symlink = fs::symlink_metadata(filename)?.is_symlink();
+            if !is_symlink && is_same_file(source, filename)? {
+                return Ok(());
+            }
+            fs::remove_file(filename)?;
+            fs::hard_link(source, filename)
+        }
+        linked => linked,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use tempfile::tempdir;
+
+    #[test]
+    fn hard_link_leaves_a_directory_in_place() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("canonical"), "restored")?;
+        fs::create_dir(temp.path().join("link"))?;
+
+        assert!(dest.hard_link("canonical", "link").is_err());
+
+        assert!(temp.path().join("link").is_dir());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn hard_link_replaces_a_symlink_to_the_canonical_file() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("canonical"), "restored")?;
+        symlink("canonical", temp.path().join("link"))?;
+
+        dest.hard_link("canonical", "link")?;
+
+        assert!(!fs::symlink_metadata(temp.path().join("link"))?.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn hard_link_keeps_the_file_when_a_symlinked_directory_makes_both_paths_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::create_dir(temp.path().join("real"))?;
+        symlink("real", temp.path().join("alias"))?;
+        fs::write(temp.path().join("real/canonical"), "restored")?;
+
+        dest.hard_link("real/canonical", "alias/canonical")?;
+
+        assert_eq!(
+            fs::read_to_string(temp.path().join("real/canonical"))?,
+            "restored"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn set_permission_leaves_the_target_of_a_symlink_where_the_node_is_not_one()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let outside = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let target = outside.path().join("target");
+        fs::write(&target, "outside")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        symlink(&target, temp.path().join("docs"))?;
+        let fifo = Node::new_node(
+            OsStr::new("docs"),
+            NodeType::Fifo,
+            Metadata {
+                mode: Some(0o777),
+                ..Metadata::default()
+            },
+        );
+
+        assert!(dest.set_permission("docs", &fifo).is_err());
+
+        assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    fn test_path_sanitization() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+
+        // Valid relative paths
+        assert_eq!(dest.path("foo/bar")?, temp.path().join("foo/bar"));
+        assert_eq!(dest.path("./foo")?, temp.path().join("foo"));
+        assert_eq!(dest.path("")?, temp.path());
+
+        // Path traversal attempts
+        assert!(dest.path("../escaped").is_err());
+        assert!(dest.path("../../etc/passwd").is_err());
+        assert!(dest.path("a/../../b").is_err());
+        assert!(dest.path("/absolute/path").is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_operations_reject_traversal() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+
+        assert!(dest.create_dir("../escaped_dir").is_err());
+        assert!(dest.write_at("../escaped_file", 0, b"data").is_err());
+        assert!(dest.read_at("../escaped_file", 0, 4).is_err());
+        assert!(dest.get_matching_file("../escaped_file", 4).is_none());
+
         Ok(())
     }
 }

@@ -1,7 +1,7 @@
 //! `forget` subcommand
 
 use derive_setters::Setters;
-use jiff::{Span, Zoned};
+use jiff::{Span, ZonedDateTime};
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -57,7 +57,7 @@ impl ForgetGroups {
     pub fn from_grouped_snapshots_with_retention(
         g: Grouped<SnapshotFile>,
         keep: &KeepOptions,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Self> {
         let groups = g
             .groups
@@ -80,7 +80,7 @@ impl ForgetGroups {
     /// * `g` - The grouped snapshots.
     /// * `now` - Time to be used to evaluate the delete option; typically now
     #[must_use]
-    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &Zoned) -> Self {
+    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &ZonedDateTime) -> Self {
         let snapshots = snapshots
             .into_iter()
             .map(|sn| {
@@ -393,7 +393,7 @@ fn equal_hour(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
 ///
 /// Whether the minutes of the snapshots are equal
 fn equal_minute(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
-    equal_half_year(sn1, sn2) && sn1.time.minute() == sn2.time.minute()
+    equal_hour(sn1, sn2) && sn1.time.minute() == sn2.time.minute()
 }
 
 impl KeepOptions {
@@ -440,7 +440,7 @@ impl KeepOptions {
         sn: &SnapshotFile,
         last: Option<&SnapshotFile>,
         has_next: bool,
-        latest_time: &Zoned,
+        latest_time: &ZonedDateTime,
     ) -> Vec<&str> {
         type MatchParameters<'a> = (
             CheckFunction,
@@ -570,7 +570,7 @@ impl KeepOptions {
     pub fn apply(
         &self,
         mut snapshots: Vec<SnapshotFile>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Vec<ForgetSnapshot>> {
         if !self.is_valid() {
             return Err(RusticError::new(
@@ -638,8 +638,8 @@ mod tests {
     struct ForgetResult(Vec<(Timestamp, bool, Vec<String>)>);
 
     // helper for parsing times
-    fn parse_time(time: &str) -> Result<Zoned> {
-        Ok(DateTime::from_str(time)?.to_zoned(TimeZone::UTC)?)
+    fn parse_time(time: &str) -> Result<ZonedDateTime> {
+        Ok(DateTime::from_str(time)?.to_zoned_datetime(TimeZone::UTC)?)
     }
 
     #[fixture]
@@ -808,6 +808,48 @@ mod tests {
         snaps
     }
 
+    fn snapshot_at(time: &str) -> Result<SnapshotFile> {
+        let opts = &crate::SnapshotOptions::default().time(parse_time(time)?);
+        Ok(SnapshotFile::from_options(opts)?)
+    }
+
+    #[rstest]
+    #[case::same_minute("2026-05-07 10:20:30", "2026-05-07 10:20:10", true)]
+    #[case::other_minute("2026-05-07 10:20:30", "2026-05-07 10:21:30", false)]
+    #[case::other_hour("2026-05-07 10:20:30", "2026-05-07 11:20:30", false)]
+    #[case::other_day("2026-05-07 10:20:30", "2026-05-08 10:20:30", false)]
+    fn equal_minute_needs_the_same_hour(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] expected: bool,
+    ) -> Result<()> {
+        let (first, second) = (snapshot_at(first)?, snapshot_at(second)?);
+
+        assert_eq!(equal_minute(&first, &second), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_minutely_keeps_the_newest_snapshots_of_hourly_runs() -> Result<()> {
+        let newest_first = [
+            "2026-09-25 17:00:00",
+            "2026-09-25 16:00:00",
+            "2026-09-25 15:00:00",
+            "2026-09-25 14:00:00",
+        ];
+        let snapshots = newest_first
+            .into_iter()
+            .map(snapshot_at)
+            .collect::<Result<Vec<_>>>()?;
+        let options = KeepOptions::default().keep_minutely(3);
+
+        let result = options.apply(snapshots, &parse_time("2026-09-25 18:00:00")?)?;
+
+        let kept: Vec<_> = result.iter().map(|snapshot| snapshot.keep).collect();
+        assert_eq!(kept, [true, true, true, false]);
+        Ok(())
+    }
+
     #[fixture]
     fn insta_forget_snapshots_redaction() -> Settings {
         let mut settings = Settings::clone_current();
@@ -817,17 +859,17 @@ mod tests {
 
     #[test]
     fn apply_empty_snapshots() -> Result<()> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let options = KeepOptions::default().keep_last(10);
         let result = options.apply(vec![], &now)?;
-        assert!(result.is_empty());
+        assert_eq!(result, []);
         Ok(())
     }
 
     #[rstest]
     #[case(KeepOptions::default())]
     fn test_apply_fails(#[case] options: KeepOptions, test_snapshots: Vec<SnapshotFile>) {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let result = options.apply(test_snapshots, &now);
         assert!(result.is_err());
     }

@@ -189,7 +189,7 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     ///
     /// If the files could not be read.
     fn stream_list<F: RepoFile>(&self, list: Vec<F::Id>, p: &Progress) -> StreamResult<F::Id, F> {
-        p.set_length(list.len() as u64);
+        p.set_length(list.len());
         // we use a zero-capacity channel; the loading is typically the bottleneck, not the processing.
         let (tx, rx) = bounded(0);
         let be = self.clone();
@@ -331,7 +331,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
         list: I,
         p: Progress,
     ) -> RusticResult<()> {
-        p.set_length(list.len() as u64);
+        p.set_length(list.len());
         list.par_bridge().try_for_each(|file| -> RusticResult<_> {
             _ = self.save_file(file)?;
             p.inc(1);
@@ -355,7 +355,7 @@ pub trait DecryptWriteBackend: WriteBackend + Clone + 'static {
         list: I,
         p: Progress,
     ) -> RusticResult<()> {
-        p.set_length(list.len() as u64);
+        p.set_length(list.len());
         list.par_bridge().try_for_each(|id| -> RusticResult<_> {
             self.remove(ID::TYPE, id, cacheable)?;
             p.inc(1);

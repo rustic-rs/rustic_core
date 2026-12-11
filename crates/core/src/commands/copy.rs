@@ -88,6 +88,16 @@ pub(crate) fn copy<'a, R: IndexedFull, S: IndexedIds>(
         }
     }
 
+    let mut data_packs = BTreeSet::new();
+    let mut data_blobs = Vec::new();
+    for id in data_ids {
+        if let Some(ie) = index.get_data(&id) {
+            _ = data_packs.insert(ie.pack);
+            data_blobs.push(CopyPackBlobs::from_index_entry(ie, id.into()));
+        }
+    }
+    repo.warm_up_wait(data_packs.iter().copied())?;
+
     let indexer = Indexer::new(be_dest.clone()).into_shared();
 
     let p = repo_dest.progress_bytes("copying data blobs...");
@@ -103,15 +113,6 @@ pub(crate) fn copy<'a, R: IndexedFull, S: IndexedIds>(
         indexer.clone(),
         pack_sizer,
     )?;
-    let data_blobs: Vec<_> = data_ids
-        .into_iter()
-        .filter_map(|id| {
-            index
-                .get_data(&id)
-                .map(|entry| CopyPackBlobs::from_index_entry(entry, id.into()))
-        })
-        .collect();
-
     copy_blobs(data_blobs, data_repacker, p)?;
 
     let p = repo_dest.progress_bytes("copying tree blobs...");
@@ -128,16 +129,13 @@ pub(crate) fn copy<'a, R: IndexedFull, S: IndexedIds>(
         pack_sizer,
     )?;
 
-    let trees: Vec<_> = tree_ids
-        .into_iter()
-        .filter_map(|id| {
-            index
-                .get_tree(&id)
-                .map(|entry| CopyPackBlobs::from_index_entry(entry, id.into()))
-        })
-        .collect();
-
-    copy_blobs(trees, tree_repacker, p)?;
+    let mut tree_blobs = Vec::new();
+    for id in tree_ids {
+        if let Some(ie) = index.get_tree(&id) {
+            tree_blobs.push(CopyPackBlobs::from_index_entry(ie, id.into()));
+        }
+    }
+    copy_blobs(tree_blobs, tree_repacker, p)?;
 
     indexer.write().unwrap().finalize()?;
 
@@ -158,7 +156,7 @@ fn copy_blobs<BE: DecryptFullBackend>(
         .coalesce(CopyPackBlobs::coalesce)
         .collect();
 
-    let length = blobs
+    let length: u64 = blobs
         .iter()
         .map(|blob| u64::from(blob.locations.length()))
         .sum();

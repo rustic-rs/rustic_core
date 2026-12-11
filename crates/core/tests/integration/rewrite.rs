@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, ffi::OsStr, path::PathBuf, str::FromStr};
 
 use anyhow::Result;
 use insta::Settings;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use pretty_assertions::assert_eq;
 use rstest::rstest;
 
@@ -40,7 +40,7 @@ fn test_rewrite(
 
     let modification = SnapshotModification::default()
         .set_label("label".to_string())
-        .set_time("2024-06-19[America/New_York]".parse::<Zoned>()?)
+        .set_time("2024-06-19[America/New_York]".parse::<ZonedDateTime>()?)
         .set_hostname("hostname".to_string())
         .add_tags(vec!["tag1,tag2".parse::<StringList>()?])
         .set_description("description".to_string())

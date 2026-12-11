@@ -1,6 +1,6 @@
 [package]
 name = "rustic_backend"
-version = "0.7.0"
+version = "0.8.0"
 authors = ["the rustic-rs team"]
 categories = ["data-structures", "filesystem"]
 documentation = "https://docs.rs/rustic_backend"
@@ -67,7 +67,7 @@ log = { workspace = true }
 # other dependencies
 bytes = { workspace = true }
 derive_setters = "0.1.9"
-jiff = "0.2.19"
+jiff = { version = "1", features = ["std"] }
 strum = { version = "0.28.0", features = ["derive"] }
 
 # general / backend choosing
@@ -75,7 +75,7 @@ hex = { version = "0.4.3", features = ["serde"] }
 rayon = { version = "1.11.0", optional = true }
 serde = { version = "1.0.228" }
 tokio = { version = "1.49.0", optional = true, default-features = false }
-typed-path = { version = "0.12.2", optional = true }
+typed-path = { version = "0.13.0", optional = true }
 url = "2.5.8"
 
 # cli support
@@ -99,16 +99,16 @@ semver = { version = "1.0.27", optional = true }
 
 # opendal backend
 bytesize = "2.3.1"
-opendal-http-transport-reqwest = { version = "0.58.2", optional = true }
+opendal-http-transport-reqwest = { version = "0.60.0", optional = true }
 
 [target.'cfg(not(windows))'.dependencies]
 # opendal backend
 # - sftp is not supported on windows, see https://github.com/apache/incubator-opendal/issues/2963
-opendal = { version = "0.58.2", features = ["blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
+opendal = { version = "0.60.0", features = ["blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # opendal backend
-opendal = { version = "0.58.2", features = ["blocking", "services-b2", "services-ftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
+opendal = { version = "0.60.0", features = ["blocking", "services-b2", "services-ftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

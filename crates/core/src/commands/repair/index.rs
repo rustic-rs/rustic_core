@@ -59,7 +59,7 @@ pub(crate) fn repair_index<S: Open>(
         match (changed, dry_run) {
             (true, true) => info!("would have modified index file {index_id}"),
             (true, false) => {
-                if !new_index.packs.is_empty() || !new_index.packs_to_delete.is_empty() {
+                if !new_index.is_empty() {
                     _ = be.save_file(&new_index)?;
                 }
                 be.remove(FileType::Index, &index_id, true)?;
@@ -75,14 +75,7 @@ pub(crate) fn repair_index<S: Open>(
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
 
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}` to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
+    p.set_length(pack_read_header.len());
     for (id, size_hint, packsize) in pack_read_header {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, size_hint, packsize) {
@@ -100,7 +93,7 @@ pub(crate) fn repair_index<S: Open>(
                 };
                 if !dry_run {
                     // write pack file to index - without the delete mark
-                    indexer.write().unwrap().add_with(pack, false)?;
+                    indexer.write().unwrap().add(pack)?;
                 }
             }
         }
@@ -137,7 +130,7 @@ impl PackChecker {
     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {
         let mut new_index = IndexFile::default();
         let mut changed = false;
-        for (p, to_delete) in indexfile.all_packs() {
+        for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
             match self.packs.remove(&id) {
@@ -162,7 +155,7 @@ impl PackChecker {
                         ));
                         changed = true;
                     } else {
-                        new_index.add(p, to_delete);
+                        new_index.add(p);
                     }
                 }
             }
@@ -196,14 +189,7 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     let p = repo.progress_counter("reading pack headers");
 
-    p.set_length(pack_read_header.len().try_into().map_err(|err| {
-        RusticError::with_source(
-            ErrorKind::Internal,
-            "Failed to convert `pack_read_header` length `{length}`  to u64.",
-            err,
-        )
-        .attach_context("length", pack_read_header.len().to_string())
-    })?);
+    p.set_length(pack_read_header.len());
 
     let index_packs: Vec<_> = pack_read_header
         .into_iter()

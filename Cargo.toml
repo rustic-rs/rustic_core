@@ -26,7 +26,7 @@ simplelog = "0.12.2"
 thiserror = "2.0.18"
 
 # dev-dependencies
-rstest = "0.26.1"
+rstest = "0.28.0"
 tempfile = "3.25.0"
 
 # see: https://nnethercote.github.io/perf-book/build-configuration.html
@@ -83,7 +83,6 @@ improper_ctypes = "warn"
 missing_copy_implementations = "warn"
 missing_debug_implementations = "warn"
 non_shorthand_field_patterns = "warn"
-no_mangle_generic_items = "warn"
 overflowing_literals = "warn"
 path_statements = "warn"
 patterns_in_fns_without_body = "warn"
