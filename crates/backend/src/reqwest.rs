@@ -1,5 +1,8 @@
+use std::collections::BTreeMap;
 use std::str::FromStr;
-use std::{collections::BTreeMap, io::Read};
+
+#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
+use std::io::Read;
 
 use jiff::SignedDuration;
 use log::warn;
@@ -18,6 +21,7 @@ pub(super) mod constants {
     pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_mins(10);
 }
 
+#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
 fn read_file_contents(log_name: &str, path: &str) -> RusticResult<Vec<u8>> {
     let mut buf = Vec::new();
     let _ = std::fs::File::open(path)
@@ -43,6 +47,7 @@ fn read_file_contents(log_name: &str, path: &str) -> RusticResult<Vec<u8>> {
     Ok(buf)
 }
 
+#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
 fn get_cacert(value: &str) -> RusticResult<reqwest::Certificate> {
     let buf = read_file_contents("cacert", value)?;
     reqwest::Certificate::from_pem(&buf).map_err(|err| {
@@ -55,6 +60,7 @@ fn get_cacert(value: &str) -> RusticResult<reqwest::Certificate> {
     })
 }
 
+#[cfg(feature = "tls-rustls")]
 fn get_tls_client_cert(value: &str) -> RusticResult<reqwest::Identity> {
     let buf = read_file_contents("tls-client-cert", value)?;
     reqwest::Identity::from_pem(&buf).map_err(|err| {
@@ -65,6 +71,33 @@ fn get_tls_client_cert(value: &str) -> RusticResult<reqwest::Identity> {
         )
         .attach_context("value", value)
     })
+}
+
+/// Report a TLS option while no TLS backend is compiled in.
+#[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
+fn tls_backend_missing(option: &str) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "Option `{option}` requires a TLS backend; enable the \
+             `tls-rustls` or `tls-native` feature of `rustic_backend`"
+        ),
+    )
+    .attach_context("option", option)
+}
+
+/// Report `http-tls-client-cert` when only `native-tls` is available: PEM
+/// client identities are a rustls-only API.
+#[cfg(all(not(feature = "tls-rustls"), feature = "tls-native"))]
+fn tls_client_cert_needs_rustls(option: &str) -> Box<RusticError> {
+    RusticError::new(
+        ErrorKind::InvalidInput,
+        format!(
+            "Option `{option}` needs PEM client identities, which are only \
+             supported by the rustls backend; enable the `tls-rustls` feature"
+        ),
+    )
+    .attach_context("option", option)
 }
 
 pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
@@ -127,14 +160,42 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
                 }
             }
         } else if option == "http-cacert" {
-            client_builder = client_builder.add_root_certificate(get_cacert(value)?);
+            #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
+            {
+                client_builder = client_builder.add_root_certificate(get_cacert(value)?);
+            }
+            #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
+            {
+                return Err(tls_backend_missing(option));
+            }
         } else if option == "http-tls-client-cert" {
-            client_builder = client_builder.identity(get_tls_client_cert(value)?);
+            #[cfg(feature = "tls-rustls")]
+            {
+                client_builder = client_builder.identity(get_tls_client_cert(value)?);
+            }
+            #[cfg(all(not(feature = "tls-rustls"), feature = "tls-native"))]
+            {
+                return Err(tls_client_cert_needs_rustls(option));
+            }
+            #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
+            {
+                return Err(tls_backend_missing(option));
+            }
         } else if option == "http-insecure-tls" {
-            match value.parse() {
+            // explicit type: `danger_accept_invalid_certs` (which would pin
+            // it to `bool`) is compiled out without a TLS backend
+            match value.parse::<bool>() {
                 Err(err) => warn!("cannot use value for `http-insecure-tls`: {err}"),
                 Ok(insecure_tls) => {
-                    client_builder = client_builder.danger_accept_invalid_certs(insecure_tls);
+                    #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
+                    {
+                        client_builder = client_builder.danger_accept_invalid_certs(insecure_tls);
+                    }
+                    #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
+                    {
+                        let _ = insecure_tls;
+                        return Err(tls_backend_missing(option));
+                    }
                 }
             }
         } else if option == "http-referer" {

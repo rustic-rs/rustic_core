@@ -89,6 +89,31 @@ This crate exposes a few features for controlling dependency usage:
 - **rest** - Enables support for the `rest` backend. *This feature is enabled by
   default*.
 
+### TLS features
+
+The TLS backend used by the `reqwest` based backends (`opendal`, `rest`,
+`rclone`) is selectable. Enable exactly one of them:
+
+- **tls-rustls** - Use `rustls` with the `aws-lc-rs` crypto provider. *This
+  feature is enabled by default*.
+- **tls-native** - Use the platform TLS implementation through `native-tls`
+  (schannel on Windows, OpenSSL on Unix). This avoids the `rustls` /
+  `aws-lc-rs` dependency chain and its C build. *This feature is disabled by
+  default*.
+
+When building with `default-features = false`, one of these features has to
+be enabled explicitly for `https://` repository URLs to work:
+
+```toml
+[dependencies]
+rustic_backend = { version = "*", default-features = false, features = ["rest", "tls-native"] }
+```
+
+Note: `http-tls-client-cert` (PEM client identities) is a rustls-only
+`reqwest` API and therefore needs `tls-rustls`; the other TLS options
+(`http-cacert`, `http-insecure-tls`) work with both backends. Without any
+TLS feature they are rejected with a configuration error.
+
 ## Usage & Examples
 
 Due to being a support crate for
