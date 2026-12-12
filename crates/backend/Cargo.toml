@@ -66,6 +66,11 @@ tls-native = [
   "opendal?/http-transport-reqwest-native-tls",
   "opendal-http-transport-reqwest?/native-tls",
 ]
+# Same TLS backend as `tls-native`, but with a vendored OpenSSL build.
+# CI checks with `--all-features` and cross compilation has no target
+# OpenSSL headers, so this keeps those jobs buildable; normal users should
+# prefer plain `tls-native` (system OpenSSL).
+tls-native-vendored = ["tls-native", "reqwest/native-tls-vendored"]
 
 [dependencies]
 # core
