@@ -43,7 +43,7 @@ pub const fn map_mode_to_go(mode: u32) -> u32 {
         S_IFLNK => go_mode |= GO_MODE_SYMLINK,
         S_IFBLK => go_mode |= GO_MODE_DEVICE,
         S_IFDIR => go_mode |= GO_MODE_DIR,
-        S_IFCHR => go_mode |= GO_MODE_CHARDEV & GO_MODE_DEVICE, // no idea why go sets both for char devices...
+        S_IFCHR => go_mode |= GO_MODE_CHARDEV | GO_MODE_DEVICE, // no idea why go sets both for char devices...
         S_IFIFO => go_mode |= GO_MODE_FIFO,
         // note that POSIX specifies regular files, whereas golang specifies irregular files
         S_IFREG => {}
