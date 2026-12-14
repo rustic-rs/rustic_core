@@ -1,12 +1,11 @@
 use std::io::{self, BufRead, BufReader};
 use std::process::{Command, Stdio};
-use std::thread::{self, sleep};
+use std::thread::sleep;
 
 use backon::{BlockingRetryable, ExponentialBuilder};
 
 use itertools::Itertools;
 use log::{debug, error, info, warn};
-use rayon::ThreadPoolBuilder;
 use serde::Deserialize;
 
 use crate::{
@@ -14,6 +13,7 @@ use crate::{
     backend::{FileType, ReadBackend},
     error::{ErrorKind, RusticError, RusticResult},
     repository::Repository,
+    thread_setup::{pool_builder, spawn, thread_setup},
 };
 
 pub(super) mod constants {
@@ -302,7 +302,7 @@ fn warm_up_batch_singular(
 
             let stdout = child.stdout.take().expect("stdout was piped");
             let progress = progress.clone();
-            let handle = thread::spawn(move || {
+            let handle = spawn(thread_setup(), move || {
                 // Singular mode handles one pack per command instance.
                 read_progress_output(stdout, 1, &progress)
             });
@@ -438,8 +438,9 @@ fn warm_up_batch_plural(
 
     let stdout = child.stdout.take().expect("stdout was piped");
     let progress_for_thread = progress.clone();
-    let handle =
-        thread::spawn(move || read_progress_output(stdout, invocation_size, &progress_for_thread));
+    let handle = spawn(thread_setup(), move || {
+        read_progress_output(stdout, invocation_size, &progress_for_thread)
+    });
 
     let status = child.wait().map_err(|err| {
         RusticError::with_source(
@@ -500,7 +501,7 @@ fn warm_up_repo<S>(
     let progress_bar = repo.progress_counter("warming up {tpe}(s)...");
     progress_bar.set_length(ids.len());
 
-    let pool = ThreadPoolBuilder::new()
+    let pool = pool_builder(thread_setup())
         .num_threads(constants::MAX_READER_THREADS_NUM)
         .build()
         .map_err(|err| {
