@@ -705,6 +705,8 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    // the test's own writers, not threads rustic_core starts
+    #[allow(clippy::disallowed_methods)]
     fn concurrent_writes_of_one_file_all_succeed_and_leave_the_content()
     -> Result<(), Box<dyn std::error::Error>> {
         let temp = tempdir()?;

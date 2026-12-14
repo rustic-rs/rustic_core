@@ -32,6 +32,7 @@ use crate::{
     index::ReadGlobalIndex,
     progress::Progress,
     repofile::snapshotfile::SnapshotSummary,
+    thread_setup::{spawn, thread_setup},
 };
 
 /// [`TreeErrorKind`] describes the errors that can come up dealing with Trees
@@ -669,13 +670,14 @@ impl TreeStreamerOnce {
         let (out_tx, out_rx) = bounded(constants::MAX_TREE_LOADER);
         let (in_tx, in_rx) = unbounded();
 
+        let setup = thread_setup();
         let mut loaders = Vec::with_capacity(constants::MAX_TREE_LOADER);
         for _ in 0..constants::MAX_TREE_LOADER {
             let be = be.clone();
             let index = index.clone();
             let in_rx = in_rx.clone();
             let out_tx = out_tx.clone();
-            loaders.push(std::thread::spawn(move || {
+            loaders.push(spawn(setup.clone(), move || {
                 for (path, id, count) in in_rx {
                     if out_tx
                         .send(Tree::from_backend(&be, &index, id).map(|tree| (path, tree, count)))
