@@ -52,6 +52,10 @@ pub(crate) fn repair_index<S: Open>(
     let be = repo.dbe();
     let mut checker = PackChecker::new(repo)?;
 
+    // The index files replaced are removed only once everything that replaces
+    // them is written, so a stop or a failed write leaves every pack indexed.
+    let mut replaced = Vec::new();
+
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let (index_id, index) = index?;
@@ -62,7 +66,7 @@ pub(crate) fn repair_index<S: Open>(
                 if !new_index.is_empty() {
                     _ = be.save_file(&new_index)?;
                 }
-                be.remove(FileType::Index, &index_id, true)?;
+                replaced.push(index_id);
             }
             (false, _) => {} // nothing to do
         }
@@ -101,6 +105,10 @@ pub(crate) fn repair_index<S: Open>(
     }
     indexer.write().unwrap().finalize()?;
     p.finish();
+
+    for index_id in &replaced {
+        be.remove(FileType::Index, index_id, true)?;
+    }
 
     Ok(())
 }
