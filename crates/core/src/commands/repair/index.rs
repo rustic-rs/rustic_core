@@ -107,6 +107,9 @@ pub(crate) fn repair_index<S: Open>(
 
 struct PackChecker {
     packs: HashMap<PackId, u32>,
+    /// Packs kept as marked entries (to-delete or to-recover) whose pack file is still there.
+    /// A later live entry for the same pack keeps the live entry instead (#697).
+    marked_packs: HashMap<PackId, u32>,
     packs_to_read: Vec<(PackId, Option<u32>, u32)>,
 }
 
@@ -123,6 +126,7 @@ impl PackChecker {
 
         Ok(Self {
             packs,
+            marked_packs: HashMap::new(),
             packs_to_read: Vec::new(),
         })
     }
@@ -133,7 +137,17 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
-            match self.packs.remove(&id) {
+            let marked = p.has_mark();
+            // #697: a marked entry which was seen first must not hide a live entry for the
+            // same pack in another index file, so a live entry can reuse the pack from there.
+            let size = self.packs.remove(&id).or_else(|| {
+                if marked {
+                    None
+                } else {
+                    self.marked_packs.remove(&id)
+                }
+            });
+            match size {
                 None => {
                     // this pack either does not exist or was already indexed in another index file => remove from index!
                     debug!("removing non-existing pack {id} from index");
@@ -155,6 +169,9 @@ impl PackChecker {
                         ));
                         changed = true;
                     } else {
+                        if marked {
+                            _ = self.marked_packs.insert(id, size);
+                        }
                         new_index.add(p);
                     }
                 }
@@ -208,4 +225,90 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::PackChecker;
+    use crate::repofile::{IndexFile, IndexPack, packfile::PackId};
+    use std::collections::HashMap;
+
+    fn pack(byte: u8, size: u32) -> IndexPack {
+        IndexPack {
+            id: format!("{byte:02x}").repeat(32).parse::<PackId>().unwrap(),
+            size: Some(size),
+            ..Default::default()
+        }
+    }
+
+    fn checker(packs: Vec<(PackId, u32)>) -> PackChecker {
+        PackChecker {
+            packs: packs.into_iter().collect(),
+            marked_packs: HashMap::new(),
+            packs_to_read: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn live_entry_wins_over_marked_entry_from_earlier_index_file() {
+        let p = pack(1, 100);
+        let id = p.id;
+        let mut c = checker(vec![(id, 100)]);
+        let marked = IndexFile {
+            packs_to_delete: vec![p.clone()],
+            ..Default::default()
+        };
+        let (marked_index, changed) = c.check_pack(marked, false);
+        assert_eq!(marked_index.packs_to_delete.len(), 1);
+        assert!(!changed);
+
+        let live = IndexFile {
+            packs: vec![p],
+            ..Default::default()
+        };
+        let (live_index, changed) = c.check_pack(live, false);
+        assert_eq!(live_index.packs.len(), 1);
+        assert_eq!(live_index.packs[0].id, id);
+        assert!(!changed);
+        assert!(c.packs_to_read.is_empty());
+    }
+
+    #[test]
+    fn live_entry_wins_over_marked_entry_from_later_index_file() {
+        let p = pack(2, 100);
+        let id = p.id;
+        let mut c = checker(vec![(id, 100)]);
+        let live = IndexFile {
+            packs: vec![p.clone()],
+            ..Default::default()
+        };
+        let (live_index, changed) = c.check_pack(live, false);
+        assert_eq!(live_index.packs.len(), 1);
+        assert!(!changed);
+
+        let marked = IndexFile {
+            packs_to_delete: vec![p],
+            ..Default::default()
+        };
+        let (marked_index, changed) = c.check_pack(marked, false);
+        assert!(marked_index.is_empty());
+        assert!(changed);
+        assert!(c.packs_to_read.is_empty());
+    }
+
+    #[test]
+    fn marked_entry_is_kept_when_no_live_entry_exists() {
+        let p = pack(3, 100);
+        let id = p.id;
+        let mut c = checker(vec![(id, 100)]);
+        let marked = IndexFile {
+            packs_to_delete: vec![p],
+            ..Default::default()
+        };
+        let (marked_index, changed) = c.check_pack(marked, false);
+        assert_eq!(marked_index.packs_to_delete.len(), 1);
+        assert!(!changed);
+        assert!(c.into_pack_to_read().is_empty());
+    }
 }
