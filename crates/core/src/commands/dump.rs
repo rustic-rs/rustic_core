@@ -1,13 +1,12 @@
 use std::{io::Write, thread::scope};
 
-use pariter::IteratorExt;
-
 use crate::{
     backend::node::{Node, NodeType},
     blob::{BlobId, BlobType, DataId},
     error::{ErrorKind, RusticError, RusticResult},
-    index::ReadIndex,
+    index::{IndexEntry, ReadIndex},
     repository::{IndexedFull, Repository},
+    thread_setup::{SetUpIteratorExt, thread_setup},
 };
 
 /// Dumps the contents of a file.
@@ -60,10 +59,11 @@ pub(crate) fn dump<S: IndexedFull>(
         .collect::<RusticResult<_>>()?;
 
     let be = repo.dbe();
+    let setup = thread_setup();
     scope(|s| -> RusticResult<()> {
         index_entries
             .iter()
-            .parallel_map_scoped(s, |ie| ie.read_data(be))
+            .parallel_map_set_up(s, setup.as_ref(), |ie: &IndexEntry| ie.read_data(be))
             .try_for_each(|res| write_blob(w, &res?))
     })
 }
