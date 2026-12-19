@@ -643,6 +643,10 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         self.be.list_with_size(tpe)
     }
 
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        self.be.list_with_size_and_errors(tpe)
+    }
+
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
         self.be.read_full(tpe, id)
     }
@@ -767,5 +771,23 @@ mod tests {
         // will be detected
         assert!(be.very_data(&data_encrypted, ul, data).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn list_with_size_and_errors_is_forwarded() {
+        let id = Id::random();
+        let mut mock = MockBackend::new();
+        let _ = mock.expect_list_with_size_and_errors().returning(move |_| {
+            (
+                vec![(id, 42)],
+                vec![RusticError::new(ErrorKind::Backend, "listing failed")],
+            )
+        });
+        let be = DecryptBackend::new(Arc::new(mock), Key::new());
+
+        let (listed, errors) = be.list_with_size_and_errors(FileType::Pack);
+
+        assert_eq!(listed, vec![(id, 42)]);
+        assert_eq!(errors.len(), 1);
     }
 }

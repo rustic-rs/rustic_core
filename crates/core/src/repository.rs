@@ -947,6 +947,34 @@ impl<S: Open> Repository<S> {
         result
     }
 
+    /// Get all snapshots from the repository respecting the given `filter`, also if the
+    /// snapshots could not be listed completely
+    ///
+    /// Each listing error is logged as a warning and the snapshots which could be listed are
+    /// returned. Use this only to show snapshots: to act on all snapshots, use
+    /// [`Repository::get_matching_snapshots`], which returns the listing error.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The filter to use
+    ///
+    /// # Errors
+    ///
+    /// * If a listed snapshot could not be read.
+    ///
+    /// # Note
+    ///
+    /// The result is not sorted and may come in random order!
+    pub fn get_matching_snapshots_lenient(
+        &self,
+        filter: impl FnMut(&SnapshotFile) -> bool,
+    ) -> RusticResult<Vec<SnapshotFile>> {
+        let p = self.progress_counter("getting snapshots...");
+        let result = SnapshotFile::update_from_backend_lenient(self.dbe(), Vec::new(), filter, &p);
+        p.finish();
+        result
+    }
+
     /// Get snapshots which are not already present and should be present.
     ///
     /// # Arguments
