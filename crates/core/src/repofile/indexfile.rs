@@ -86,7 +86,7 @@ impl IndexFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Display, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Display, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 /// The possible marks set on a pack file in the index
 /// Note: The ordering here is important for prune to work safely in edge cases!
 pub enum IndexMarkType {

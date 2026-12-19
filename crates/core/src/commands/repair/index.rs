@@ -2,7 +2,7 @@
 use derive_setters::Setters;
 use log::{debug, info, warn};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 
 use crate::{
     backend::{
@@ -11,7 +11,9 @@ use crate::{
     },
     error::{ErrorKind, RusticError, RusticResult},
     index::{GlobalIndex, binarysorted::IndexCollector, indexer::Indexer},
-    repofile::{IndexFile, IndexPack, PackHeader, PackHeaderRef, packfile::PackId},
+    repofile::{
+        IndexFile, IndexPack, PackHeader, PackHeaderRef, indexfile::IndexMarkType, packfile::PackId,
+    },
     repository::{Open, Repository},
 };
 
@@ -67,18 +69,17 @@ pub(crate) fn repair_index<S: Open>(
             (false, _) => {} // nothing to do
         }
     }
+    checker.finalize();
     p.finish();
 
-    let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(checker.packs_to_read())?;
 
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
-
-    p.set_length(pack_read_header.len());
-    for (id, size_hint, packsize) in pack_read_header {
+    p.set_length(checker.len());
+    for (id, mark, info) in checker.into_pack_checker_infos() {
         debug!("reading pack {id}...");
-        match PackHeader::from_file(be, id, size_hint, packsize) {
+        match PackHeader::from_file(be, id, info.size_hint, info.size) {
             Err(err) => {
                 warn!(
                     "error reading pack {id} (-> removing from index): {}",
@@ -89,6 +90,7 @@ pub(crate) fn repair_index<S: Open>(
                 let pack = IndexPack {
                     blobs: header.into_blobs(),
                     id,
+                    mark,
                     ..Default::default()
                 };
                 if !dry_run {
@@ -105,9 +107,14 @@ pub(crate) fn repair_index<S: Open>(
     Ok(())
 }
 
+struct PackCheckerInfo {
+    to_read: bool,
+    size: u32,
+    size_hint: Option<u32>,
+}
+
 struct PackChecker {
-    packs: HashMap<PackId, u32>,
-    packs_to_read: Vec<(PackId, Option<u32>, u32)>,
+    packs: HashMap<(PackId, IndexMarkType), PackCheckerInfo>,
 }
 
 impl PackChecker {
@@ -117,14 +124,20 @@ impl PackChecker {
         let packs: HashMap<_, _> = be
             .list_with_size(FileType::Pack)?
             .into_iter()
-            .map(|(id, size)| (PackId::from(id), size))
+            .map(|(id, size)| {
+                (
+                    (PackId::from(id), IndexMarkType::Recover),
+                    PackCheckerInfo {
+                        to_read: true,
+                        size,
+                        size_hint: None,
+                    },
+                )
+            })
             .collect();
         p.finish();
 
-        Ok(Self {
-            packs,
-            packs_to_read: Vec::new(),
-        })
+        Ok(Self { packs })
     }
 
     fn check_pack(&mut self, indexfile: IndexFile, read_all: bool) -> (IndexFile, bool) {
@@ -133,13 +146,14 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
-            match self.packs.remove(&id) {
-                None => {
+            match self.packs.entry((id, p.mark)) {
+                Entry::Vacant(_) => {
                     // this pack either does not exist or was already indexed in another index file => remove from index!
                     debug!("removing non-existing pack {id} from index");
                     changed = true;
                 }
-                Some(size) => {
+                Entry::Occupied(mut entry) => {
+                    let size = entry.get().size;
                     if index_size != size {
                         info!(
                             "pack {id}: size computed by index: {index_size}, actual size: {size}, will re-read header"
@@ -148,13 +162,10 @@ impl PackChecker {
 
                     if index_size != size || read_all {
                         // pack exists, but sizes do not match or we want to read all pack files
-                        self.packs_to_read.push((
-                            id,
-                            Some(PackHeaderRef::from_index_pack(&p).size()),
-                            size,
-                        ));
+                        entry.get_mut().size_hint = Some(PackHeaderRef::from_index_pack(&p).size());
                         changed = true;
                     } else {
+                        entry.get_mut().to_read = false;
                         new_index.add(p);
                     }
                 }
@@ -163,11 +174,23 @@ impl PackChecker {
         (new_index, changed)
     }
 
-    fn into_pack_to_read(mut self) -> Vec<(PackId, Option<u32>, u32)> {
-        // add packs which are listed but not contained in the index
-        self.packs_to_read
-            .extend(self.packs.into_iter().map(|(id, size)| (id, None, size)));
-        self.packs_to_read
+    fn finalize(&mut self) {
+        // only keep packs which must be read
+        self.packs.retain(|_, info| info.to_read);
+    }
+
+    fn packs_to_read(&self) -> impl ExactSizeIterator<Item = PackId> + Clone {
+        self.packs.keys().map(|key| key.0)
+    }
+
+    fn len(&self) -> usize {
+        self.packs.len()
+    }
+
+    fn into_pack_checker_infos(
+        self,
+    ) -> impl Iterator<Item = (PackId, IndexMarkType, PackCheckerInfo)> {
+        self.packs.into_iter().map(|(key, val)| (key.0, key.1, val))
     }
 }
 
@@ -180,24 +203,25 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
-        collector.extend(checker.check_pack(index?.1, false).0.packs);
+        collector.extend(checker.check_pack(index?.1, false).0.all_packs());
     }
+    checker.finalize();
     p.finish();
 
-    let pack_read_header = checker.into_pack_to_read();
-    repo.warm_up_wait(pack_read_header.iter().map(|(id, _, _)| *id))?;
+    repo.warm_up_wait(checker.packs_to_read())?;
 
     let p = repo.progress_counter("reading pack headers");
 
-    p.set_length(pack_read_header.len());
+    p.set_length(checker.len());
 
-    let index_packs: Vec<_> = pack_read_header
-        .into_iter()
-        .map(|(id, size_hint, packsize)| {
+    let index_packs: Vec<_> = checker
+        .into_pack_checker_infos()
+        .map(|(id, mark, info)| {
             debug!("reading pack {id}...");
             let pack = IndexPack {
                 id,
-                blobs: PackHeader::from_file(be, id, size_hint, packsize)?.into_blobs(),
+                mark,
+                blobs: PackHeader::from_file(be, id, info.size_hint, info.size)?.into_blobs(),
                 ..Default::default()
             };
             p.inc(1);
