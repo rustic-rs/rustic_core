@@ -72,9 +72,13 @@ pub struct RestoreOptions {
 
 #[derive(Serialize, Default, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+/// How a restore writes runs of zeros
 pub enum SparseRestore {
     #[default]
+    /// Every blob is written
     No,
+    /// A blob that is all zeros is left as a hole in a file the restore creates, and written
+    /// to a file that already existed at its path
     ByContent,
 }
 
@@ -136,6 +140,12 @@ pub(crate) fn restore_repository<S: IndexedTree>(
     dest: &LocalDestination,
 ) -> RusticResult<()> {
     repo.warm_up_wait(file_infos.to_packs().into_iter())?;
+    // A hole reads as zeros only in a file this restore created; an existing file's old bytes
+    // would stay where the blob has zeros, so they are written there, as restic does.
+    let holes: Option<Vec<bool>> = match opts.sparse.unwrap_or_default() {
+        SparseRestore::ByContent => Some(file_infos.existed.iter().map(|e| !e).collect()),
+        SparseRestore::No => None,
+    };
     restore_contents(
         repo,
         dest,
@@ -143,7 +153,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         file_infos.file_lengths,
         file_infos.r,
         file_infos.restore_size,
-        opts.sparse.unwrap_or_default(),
+        holes.as_deref(),
     )?;
 
     let p = repo.progress_spinner("setting metadata...");
@@ -553,7 +563,7 @@ fn restore_contents<S: Open>(
     file_lengths: Vec<u64>,
     restore_info: RestoreInfo,
     restore_size: u64,
-    sparse: SparseRestore,
+    holes: Option<&[bool]>,
 ) -> RusticResult<()> {
     let be = repo.dbe();
 
@@ -687,10 +697,7 @@ fn restore_contents<S: Open>(
                                 }
                             }
                         };
-                        let is_sparse = match sparse {
-                            SparseRestore::ByContent => data.iter().all(|&b| b == 0),
-                            SparseRestore::No => false,
-                        };
+                        let is_zero = holes.is_some() && data.iter().all(|&b| b == 0);
 
                         for (file_idx, start) in name_dests {
                             let data = data.clone();
@@ -714,7 +721,8 @@ fn restore_contents<S: Open>(
                                     sizes_guard[file_idx] = 0;
                                 }
                                 drop(sizes_guard);
-                                if !is_sparse && let Err(err) = dest.write_at(path, start, &data) {
+                                let hole = is_zero && holes.is_some_and(|holes| holes[file_idx]);
+                                if !hole && let Err(err) = dest.write_at(path, start, &data) {
                                     fail(dest_error(
                                         "Failed to write to the file `{path}`.",
                                         path,
@@ -759,6 +767,8 @@ pub struct RestorePlan {
     names: Filenames,
     /// The length of the files to restore
     file_lengths: Vec<u64>,
+    /// Whether something stood at each file's path when the restore was planned
+    existed: Vec<bool>,
     /// The restore information
     r: RestoreInfo,
     /// candidates for hardlinks
@@ -868,6 +878,12 @@ impl RestorePlan {
             }
 
         let file_idx = self.names.len();
+        // A path that cannot be resolved counts as existing, which writes zeros rather than
+        // leaving a hole over whatever is there.
+        let existed = dest
+            .path(&name)
+            .map_or(true, |path| path.symlink_metadata().is_ok());
+        self.existed.push(existed);
         self.names.push(name);
         let mut file_pos = 0;
         let mut has_unmatched = false;
