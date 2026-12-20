@@ -1526,6 +1526,13 @@ mod tests {
     use crate::blob::tree::TreeId;
 
     #[test]
+    fn ensure_mark_ordering() {
+        // test to ensure ordering is correct, this is crucial for a safe prune which running parallel to backups/other prunes!
+        assert!(IndexMarkType::Recover < IndexMarkType::None);
+        assert!(IndexMarkType::None < IndexMarkType::Delete);
+    }
+
+    #[test]
     fn test_collect_used_node_blobs_dir_without_subtree_does_not_panic() {
         let mut ids = BTreeMap::new();
         let node = Node {
