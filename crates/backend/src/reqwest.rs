@@ -47,17 +47,27 @@ fn read_file_contents(log_name: &str, path: &str) -> RusticResult<Vec<u8>> {
     Ok(buf)
 }
 
+/// All certificates of a PEM file (restic `--cacert` reads a bundle too). An empty file is
+/// refused: it would leave no trusted root at all.
 #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
-fn get_cacert(value: &str) -> RusticResult<reqwest::Certificate> {
+fn get_cacert(value: &str) -> RusticResult<Vec<reqwest::Certificate>> {
     let buf = read_file_contents("cacert", value)?;
-    reqwest::Certificate::from_pem(&buf).map_err(|err| {
+    let certs = reqwest::Certificate::from_pem_bundle(&buf).map_err(|err| {
         RusticError::with_source(
             ErrorKind::InvalidInput,
             "Cannot parse cacert `{value}`",
             err,
         )
         .attach_context("value", value)
-    })
+    })?;
+    if certs.is_empty() {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "No certificate in cacert `{value}`",
+        )
+        .attach_context("value", value));
+    }
+    Ok(certs)
 }
 
 #[cfg(feature = "tls-rustls")]
@@ -162,7 +172,7 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
         } else if option == "http-cacert" {
             #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
             {
-                client_builder = client_builder.add_root_certificate(get_cacert(value)?);
+                client_builder = client_builder.tls_certs_only(get_cacert(value)?);
             }
             #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
             {
@@ -213,4 +223,30 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
     })?;
 
     Ok(client)
+}
+
+#[cfg(all(test, any(feature = "tls-rustls", feature = "tls-native")))]
+mod tests {
+    use super::*;
+
+    // two self-signed test CAs (EC P-256, no private key kept); public test data only
+    const BUNDLE: &str = "-----BEGIN CERTIFICATE-----\nMIIBjDCCATOgAwIBAgIUAwXAX0pRSDwZdYt1v/EWUj5aPjgwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYTAgFw0yNjEyMjAyMDIzMThaGA8y\nMTI2MTEyNjIwMjMxOFowGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYTBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABHO+wV3hgRS9SuMiyMHy2oBRhp+0SCP+dGqL\ntr1DhIu7ThK3wxw5gPSVFD+4PJmzYJkHN5wG7YuCtkwrgx1PLuGjUzBRMB0GA1Ud\nDgQWBBSUSo3X7dkMp4+t4j819BDa0s4qyDAfBgNVHSMEGDAWgBSUSo3X7dkMp4+t\n4j819BDa0s4qyDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBxp\nnrIil1uDczwkdbTGdA+m5wAzzBXpHbLTAMz/2vNfAiAOwNWHVNKqDknMZ28MOe9e\n8ozgN5MUbiRklZu/SxOqsg==\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIBjDCCATOgAwIBAgIUFbY7DZSSyhk8NiyZASYsIKXe/fQwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYjAgFw0yNjEyMjAyMDIzMThaGA8y\nMTI2MTEyNjIwMjMxOFowGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYjBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABBfYSDQTlPJgwN/zptQtG1VVaDNrTyCpRJu4\nob72VGTb7vGkV0LPLVeBM2azcA/1QGZtSBF9S+nHwSWdT7RZP8qjUzBRMB0GA1Ud\nDgQWBBSdOrL9YTzQ9zqJ96etmNL9mnLf9jAfBgNVHSMEGDAWgBSdOrL9YTzQ9zqJ\n96etmNL9mnLf9jAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIGKi\nA4VeVqVbVbMv7xhEmIEGK3EDSD89KdZxMDAoaGSoAiBDB3c0ExbLdLS4Px0ORzMw\n2fvrxVyyqDajaeR4h+mZGA==\n-----END CERTIFICATE-----";
+
+    fn file(name: &str, body: &str) -> String {
+        let p = std::env::temp_dir().join(format!("rustic-cacert-{}-{name}", std::process::id()));
+        std::fs::write(&p, body).unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn cacert_reads_every_certificate_and_refuses_an_empty_file() {
+        let bundle = file("bundle.pem", BUNDLE);
+        assert_eq!(get_cacert(&bundle).unwrap().len(), 2);
+        let empty = file("empty.pem", "");
+        assert!(get_cacert(&empty).is_err(), "no certificate: no trusted root at all");
+        let opts = BTreeMap::from([("http-cacert".to_string(), bundle.clone())]);
+        assert!(reqwest_client(&opts).is_ok());
+        _ = std::fs::remove_file(bundle);
+        _ = std::fs::remove_file(empty);
+    }
 }
