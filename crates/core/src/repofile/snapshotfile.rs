@@ -713,19 +713,25 @@ impl SnapshotFile {
                 Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
             }
             Some(max_n) => {
-                let ids: BTreeMap<_, _> = requests
-                    .ids
-                    .iter()
-                    .enumerate()
-                    .map(|(num, r)| (r, num))
-                    .collect();
-                let mut vec_ids = vec![Self::default(); ids.len()];
+                // Map each requested id to ALL positions at which it appears in
+                // the request list. A `BTreeMap<id, usize>` would collapse
+                // duplicates and keep only the LAST position, while `vec_ids`
+                // must stay aligned with `requests.ids` (one slot per request,
+                // consumed in order by `map_results`) -- otherwise duplicate ids
+                // together with a `latest` request index out of bounds / desync.
+                let mut ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
+                for (num, r) in requests.ids.iter().enumerate() {
+                    ids.entry(r).or_default().push(num);
+                }
+                let mut vec_ids = vec![Self::default(); requests.ids.len()];
                 let mut ids_starts_with = FindUniqueResults::new(&requests.starts_with);
 
                 // search for id names while iterating snapshots to get latest ones
                 let iter = Self::iter_all_from_backend(be, predicate, p)?.inspect(|sn| {
-                    if let Some(idx) = ids.get(&sn.id) {
-                        vec_ids[*idx] = sn.clone();
+                    if let Some(positions) = ids.get(&sn.id) {
+                        for &pos in positions {
+                            vec_ids[pos] = sn.clone();
+                        }
                     }
                     ids_starts_with.add_item(
                         sn.clone(),
@@ -1609,6 +1615,33 @@ mod tests {
         .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id3, id1, id3]);
+    }
+
+    /// Regression test: a `latest~N` request mixed with DUPLICATE full ids used
+    /// to panic (index out of bounds) in `from_strs`'s `Some(max_n)` branch:
+    /// the requested ids were collected into a `BTreeMap<id, position>` which
+    /// collapsed duplicates (keeping only the LAST position), while the result
+    /// vector was sized by the number of unique ids and indexed by request
+    /// positions. With ids `[id1, id1, id3]` the map kept `id1 -> 1`, and a
+    /// request position of 2 indexed out of bounds.
+    #[rstest]
+    fn test_snapshot_file_from_strs_latest_with_duplicate_ids() {
+        let p = Progress::new(NoProgress);
+        let (be, [id1, id2, id3]) = setup_mock_backend();
+        let id1_full = "0011223344556677001122334455667700112233445566770000000000000001";
+        let id3_full = "0031223344556677001122334455667700112233445566770000000000000003";
+
+        // latest~1 + id1 + id1 (duplicate) + id3 -> 4 requests, 3 unique ids.
+        // Must resolve to [id2 (latest~1), id1, id1, id3] without panicking.
+        let snaps = SnapshotFile::from_strs(
+            &be,
+            &["latest~1", id1_full, id1_full, id3_full],
+            |_sn| true,
+            &p,
+        )
+        .expect("duplicate ids with latest~N must resolve, not panic");
+        let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
+        assert_eq!(ids, vec![id2, id1, id1, id3]);
     }
 
     #[test]
