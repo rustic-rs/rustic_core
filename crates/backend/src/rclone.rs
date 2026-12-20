@@ -266,6 +266,11 @@ impl RcloneBackend {
             Some(url) => url.clone(),
         };
 
+        // From here on, any error must not leave the spawned rclone process behind:
+        // wrap it so that every early-return path kills it (otherwise an orphaned
+        // `rclone serve` keeps running after rustic exits, e.g. on a bad `rest-url`).
+        let mut child = ChildCleanup { child: Some(child) };
+
         if use_password {
             if !rest_url.starts_with("http://") {
                 return Err(RusticError::new(
@@ -278,7 +283,13 @@ impl RcloneBackend {
         }
 
         debug!("using REST backend with url {}.", url.as_ref());
-        let rest = RestBackend::new(rest_url, options)?;
+        let rest = match RestBackend::new(rest_url, options) {
+            Ok(rest) => rest,
+            Err(err) => {
+                child.cleanup();
+                return Err(err);
+            }
+        };
 
         let handle = Some(std::thread::spawn(move || {
             loop {
@@ -293,11 +304,47 @@ impl RcloneBackend {
         }));
 
         Ok(Self {
-            child,
+            child: child.disarm(),
             url: String::from(url.as_ref()),
             rest,
             handle,
         })
+    }
+}
+
+/// Owns the spawned rclone process until [`RcloneBackend`] is fully constructed.
+///
+/// While `new()` can still fail after `spawn()`, the child would otherwise be
+/// dropped without being killed (an orphaned `rclone serve` process keeps
+/// running after rustic exits). This wrapper kills the child on every early
+/// return; once construction succeeds, [`Self::disarm`] transfers ownership to
+/// `RcloneBackend`, whose `Drop` kills the child as before.
+struct ChildCleanup {
+    child: Option<Child>,
+}
+
+impl ChildCleanup {
+    /// Kill the child if it is still around. Used on error paths of `new()`.
+    fn cleanup(&mut self) {
+        if let Some(child) = self.child.take() {
+            let mut child = child;
+            // Best effort: the child may have exited already; killing a reaped or
+            // zombie child is not an error on Linux/macOS. Ignore any error here --
+            // we are already on an error path and must not mask the original error.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    /// Take the child out, transferring ownership to `RcloneBackend`.
+    fn disarm(mut self) -> Child {
+        self.child.take().expect("child already cleaned up")
+    }
+}
+
+impl Drop for ChildCleanup {
+    fn drop(&mut self) {
+        self.cleanup();
     }
 }
 
