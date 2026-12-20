@@ -58,3 +58,70 @@ fn test_vfs(
     assert_eq!(Bytes::new(), repo.read_file_at(&file, 0, 0)?); // empty files
     Ok(())
 }
+
+#[rstest]
+fn test_vfs_snapshot_time(
+    tar_gz_testdata: Result<TestSource>,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use rustic_core::vfs::{IdenticalSnapshot, Latest};
+
+    let (source, repo) = (tar_gz_testdata?, set_up_repo?.to_indexed_ids()?);
+
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+
+    let snapshot = repo.backup(&opts, &source.path_list(), SnapshotFile::default())?;
+
+    let expected = snapshot.time.timestamp();
+    let tree_id = snapshot.tree;
+    let repo = repo.to_indexed()?;
+
+    let vfs = Vfs::from_snapshots(
+        vec![snapshot],
+        "snapshot",
+        "%Y-%m-%d",
+        Latest::AsDir,
+        IdenticalSnapshot::AsDir,
+    )?;
+
+    let entries = vfs.dir_entries_from_path(&repo, &PathBuf::new())?;
+
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        assert_eq!(entry.meta.mtime, Some(expected));
+    }
+
+    for name in ["snapshot", "latest"] {
+        let node = vfs.node_from_path(&repo, &PathBuf::from(name))?;
+        assert_eq!(node.meta.mtime, Some(expected));
+    }
+
+    let mut pending = vec![PathBuf::new()];
+    let mut checked_files = 0;
+
+    while let Some(relative) = pending.pop() {
+        let path = PathBuf::from("snapshot").join(&relative);
+
+        for entry in vfs.dir_entries_from_path(&repo, &path)? {
+            let child = relative.join(&entry.name);
+            let original = repo.node_from_path(tree_id, &child)?;
+            let node = vfs.node_from_path(&repo, &PathBuf::from("snapshot").join(&child))?;
+
+            assert_eq!(entry.meta.mtime, original.meta.mtime);
+            assert_eq!(node.meta.mtime, original.meta.mtime);
+
+            if entry.is_dir() {
+                pending.push(child);
+            } else if original.content.is_some() && original.meta.mtime.is_some() {
+                checked_files += 1;
+            }
+        }
+    }
+
+    assert!(checked_files > 0);
+
+    let root = vfs.node_from_path(&repo, &PathBuf::new())?;
+    assert_eq!(root.meta.mtime, None);
+
+    Ok(())
+}
