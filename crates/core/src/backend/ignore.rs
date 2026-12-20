@@ -350,7 +350,9 @@ impl Iterator for LocalSourceWalker {
                 }
             })?;
             let path = entry.path().display().to_string();
-            let file_type = entry.file_type().map(listed_file_type);
+            // The type its parent's listing gave, which outlives an entry
+            // removed before its metadata was read.
+            let file_type = entry.file_type();
             self.save_opts.map_entry(entry).map_err(|err| {
                 let mut err = RusticError::with_source(
                     ErrorKind::InputOutput,
@@ -358,10 +360,8 @@ impl Iterator for LocalSourceWalker {
                     err,
                 )
                 .attach_context("path", path);
-                // The type its parent's listing gave, which outlives an entry
-                // removed before its metadata was read.
                 if let Some(file_type) = file_type {
-                    err = err.attach_context("file_type", file_type);
+                    err = err.attach_context("file_type", listed_file_type(file_type));
                 }
                 err
             })
