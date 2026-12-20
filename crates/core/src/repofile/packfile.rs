@@ -227,7 +227,10 @@ impl PackHeader {
     /// * If reading the binary representation failed
     pub(crate) fn from_binary(pack: &[u8]) -> PackFileResult<Self> {
         let mut reader = Cursor::new(pack);
-        let mut offset = 0;
+        // Use checked arithmetic so a malformed/crafted header with huge `len`
+        // fields cannot overflow `offset` (debug panic / release wrap). A header
+        // whose entries do not fit in u32 is invalid; reject it.
+        let mut offset: u32 = 0;
         let mut blobs = Vec::new();
         loop {
             let blob = match HeaderEntry::read(&mut reader) {
@@ -235,7 +238,12 @@ impl PackHeader {
                 Err(err) if err.is_eof() => break,
                 Err(err) => return Err(PackFileErrorKind::ReadingBinaryRepresentationFailed(err)),
             };
-            offset += blob.location.length;
+            offset = offset.checked_add(blob.location.length).ok_or(
+                PackFileErrorKind::ReadingBinaryRepresentationFailed(binrw::Error::AssertFail {
+                    pos: reader.position(),
+                    message: "pack header blob length accumulation overflows u32".to_string(),
+                }),
+            )?;
             blobs.push(blob);
         }
         Ok(Self(blobs))
@@ -394,5 +402,128 @@ impl<'a> PackHeaderRef<'a> {
                 .map_err(PackFileErrorKind::WritingBinaryRepresentationFailed)?;
         }
         Ok(writer.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::BlobId;
+
+    /// Build a raw `HeaderEntry` wire encoding: magic byte + fields (little-endian).
+    /// Uncompressed entries: magic + len(u32) + id(32 raw bytes) = 37 bytes.
+    /// Compressed entries: magic + len(u32) + len_data(u32) + id(32) = 41 bytes.
+    fn entry(magic: u8, len: u32, id: [u8; 32]) -> Vec<u8> {
+        let mut v = vec![magic];
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&id);
+        v
+    }
+
+    fn entry_comp(magic: u8, len: u32, len_data: u32, id: [u8; 32]) -> Vec<u8> {
+        let mut v = vec![magic];
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(&len_data.to_le_bytes());
+        v.extend_from_slice(&id);
+        v
+    }
+
+    /// A valid single uncompressed-data entry parses to one blob with the right
+    /// location, and `into_blobs` preserves it.
+    #[test]
+    fn pack_header_parses_valid_single_entry() {
+        let id = [0xAB; 32];
+        // `from_binary` consumes entries until EOF; do NOT append a length field
+        // (that is the trailing `PackHeaderLength`, parsed separately by callers).
+        let data = entry(0, 100, id);
+
+        let header = PackHeader::from_binary(&data).expect("valid header must parse");
+        let blobs = header.into_blobs();
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs[0].location.length, 100);
+        assert_eq!(blobs[0].location.offset, 0);
+        assert_eq!(blobs[0].tpe, BlobType::Data);
+    }
+
+    /// An unknown magic byte is a hard error (not silently skipped, not a panic).
+    #[test]
+    fn pack_header_rejects_unknown_magic() {
+        let data = entry(9, 50, [0; 32]);
+        let res = PackHeader::from_binary(&data);
+        assert!(res.is_err(), "unknown magic must error, got {res:?}");
+    }
+
+    /// A truncated entry (fewer bytes than the entry length) errors, does not panic.
+    #[test]
+    fn pack_header_rejects_truncated_entry() {
+        // uncompressed entry needs 37 bytes; give only 10
+        let data = entry(0, 50, [0; 32]);
+        let data = data[..10].to_vec();
+        let res = PackHeader::from_binary(&data);
+        assert!(res.is_err(), "truncated entry must error, got {res:?}");
+    }
+
+    /// Empty input parses to zero blobs (clean EOF), not an error or panic.
+    #[test]
+    fn pack_header_empty_input_is_empty() {
+        let header = PackHeader::from_binary(&[]).expect("empty input must parse");
+        assert_eq!(header.into_blobs().len(), 0);
+    }
+
+    /// Multiple entries accumulate offsets correctly (offset of entry N = sum of
+    /// preceding lengths).
+    #[test]
+    fn pack_header_accumulates_offsets() {
+        let mut data = entry(0, 10, [1; 32]);
+        data.extend_from_slice(&entry(1, 20, [2; 32]).as_slice());
+        data.extend_from_slice(&entry_comp(2, 30, 15, [3; 32]).as_slice());
+
+        let header = PackHeader::from_binary(&data).expect("multi-entry header must parse");
+        let blobs = header.into_blobs();
+        assert_eq!(blobs.len(), 3);
+        assert_eq!(blobs[0].location.offset, 0);
+        assert_eq!(blobs[1].location.offset, 10);
+        assert_eq!(blobs[2].location.offset, 30);
+        // compressed entry carries uncompressed_length
+        assert_eq!(
+            blobs[2].location.uncompressed_length.map(|n| n.get()),
+            Some(15)
+        );
+    }
+
+    /// A huge `len` on an entry must not panic during parse; with the fix the
+    /// offset accumulation uses checked arithmetic and the malformed header is
+    /// rejected with a clean error. (Without the fix this panics on overflow in
+    /// debug builds / wraps in release.) Pins the "valid-length wrong-content"
+    /// axis: the danger is in *consumers* of the parsed locations, not the
+    /// parser — but the parser must still not blow up on crafted input.
+    #[test]
+    fn pack_header_huge_len_is_rejected_not_panicking() {
+        // Two entries; the second claims a huge length so the accumulation
+        // `offset += length` would overflow u32.
+        let mut data = entry(0, 10, [1; 32]);
+        data.extend_from_slice(&entry(0, u32::MAX, [2; 32]).as_slice());
+        let res = std::panic::catch_unwind(|| PackHeader::from_binary(&data));
+        assert!(res.is_ok(), "parse with huge len must not panic");
+        assert!(
+            res.unwrap().is_err(),
+            "a header whose lengths overflow u32 must be rejected"
+        );
+    }
+
+    /// Overflow probe: two entries each with len = u32::MAX / 2 + 1 force the
+    /// `offset += length` accumulation to exceed u32. Must be rejected cleanly,
+    /// never panic (debug) or silently wrap (release).
+    #[test]
+    fn pack_header_offset_overflow_is_rejected() {
+        let half = (u32::MAX / 2) + 1;
+        let mut data = entry(0, half, [1; 32]);
+        data.extend_from_slice(&entry(0, half, [2; 32]).as_slice());
+        let res = std::panic::catch_unwind(|| PackHeader::from_binary(&data));
+        assert!(res.is_ok(), "offset overflow must not panic");
+        assert!(
+            res.unwrap().is_err(),
+            "a header whose accumulated offsets overflow u32 must be rejected"
+        );
     }
 }
