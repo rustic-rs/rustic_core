@@ -8,8 +8,8 @@ use bytes::Bytes;
 use futures_util::stream;
 use log::{trace, warn};
 use reqwest::{
-    Body, Client, StatusCode, Url,
-    header::{CONTENT_LENGTH, HeaderMap, HeaderValue},
+    Body, Client, Response, StatusCode, Url,
+    header::{CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION},
 };
 use serde::Deserialize;
 use tokio::runtime::Runtime;
@@ -29,12 +29,89 @@ pub(super) mod constants {
     pub(super) const DEFAULT_RETRY: usize = 5;
 }
 
-fn construct_backoff_error(err: reqwest::Error) -> Box<RusticError> {
-    RusticError::with_source(
-        ErrorKind::Backend,
-        "Backoff failed, please check the logs for more information.",
-        err,
-    )
+/// Why a request failed: reqwest's error, which holds a client or server error's status,
+/// or a final answer that is neither a success nor an error status.
+#[derive(Debug)]
+enum RequestError {
+    /// The request failed, or was answered with a client or server error.
+    Http(reqwest::Error),
+    /// The server answered with a status that is no success, such as a redirect the client
+    /// did not follow: a `307` or `308` to a request whose streamed body cannot be sent
+    /// again, or one without a `Location`. The request did nothing.
+    Unsuccessful {
+        /// The status the server answered.
+        status: StatusCode,
+        /// The answer's `Location`, if it has one.
+        location: Option<String>,
+        /// The url the request was sent to, its password hidden.
+        url: String,
+    },
+}
+
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(err) => err.fmt(f),
+            Self::Unsuccessful { status, url, .. } => {
+                write!(f, "answer {status} for url ({url}) is no success")
+            }
+        }
+    }
+}
+
+impl From<reqwest::Error> for RequestError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Http(err)
+    }
+}
+
+/// The response, if its status is a success.
+///
+/// # Errors
+///
+/// * A client or server error, as [`Response::error_for_status`] returns it.
+/// * Any other status that is no success, such as a redirect that was not followed, as
+///   [`RequestError::Unsuccessful`]: reqwest returns a `3xx` as an answer, which would
+///   otherwise read as a success.
+fn successful(response: Response) -> Result<Response, RequestError> {
+    let response = response.error_for_status()?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let mut url = response.url().clone();
+    if url.password().is_some() {
+        _ = url.set_password(Some("***"));
+    }
+    Err(RequestError::Unsuccessful {
+        status,
+        location: response
+            .headers()
+            .get(LOCATION)
+            .map(|location| String::from_utf8_lossy(location.as_bytes()).into_owned()),
+        url: url.to_string(),
+    })
+}
+
+fn construct_backoff_error(err: RequestError) -> Box<RusticError> {
+    match err {
+        RequestError::Http(err) => RusticError::with_source(
+            ErrorKind::Backend,
+            "Backoff failed, please check the logs for more information.",
+            err,
+        ),
+        RequestError::Unsuccessful {
+            status,
+            location,
+            url,
+        } => RusticError::new(
+            ErrorKind::Backend,
+            "The server answered `{status}` to the request for `{url}`, which is no success, so the request did nothing. Its location is `{location}`; if the server redirects, use the URL it redirects to.",
+        )
+        .attach_context("status", status.to_string())
+        .attach_context("url", url)
+        .attach_context("location", location.unwrap_or_else(|| "none".to_string())),
+    }
 }
 
 /// A backend implementation that uses REST to access the backend.
@@ -65,23 +142,26 @@ impl RestBackend {
     ///
     /// -  `client_error` are considered permanent
     /// -  `507 Insufficient Storage` is considered permanent, as the server is full
+    /// -  a final answer that is neither a success nor an error, such as a redirect that was
+    ///    not followed, is considered permanent, as the server would answer it again
     /// - others are not, and are subject to retry
     ///
     /// ## Returns
     ///
     /// The operation result
     /// or the last error (permanent or not) that occurred.
-    fn retry_notify<F, T>(&self, op: F) -> Result<T, reqwest::Error>
+    fn retry_notify<F, T>(&self, op: F) -> Result<T, RequestError>
     where
-        F: FnMut() -> Result<T, reqwest::Error>,
+        F: FnMut() -> Result<T, RequestError>,
     {
         op.retry(self.backoff)
-            .when(|err| {
+            .when(|err| match err {
                 // retry without a status; do not retry if `is_client_error` or if the server is full
-                err.status().is_none_or(|status_code| {
+                RequestError::Http(err) => err.status().is_none_or(|status_code| {
                     !status_code.is_client_error()
                         && status_code != StatusCode::INSUFFICIENT_STORAGE
-                })
+                }),
+                RequestError::Unsuccessful { .. } => false,
             })
             .notify(|err, duration| warn!("Error {err} at {duration:?}, retrying"))
             .call()
@@ -234,29 +314,26 @@ impl ReadBackend for RestBackend {
         self.retry_notify(|| {
             runtime().block_on(async {
                 if tpe == FileType::Config {
-                    return Ok(
-                        if self
-                            .client
-                            .head(url.clone())
-                            .send()
-                            .await?
-                            .status()
-                            .is_success()
-                        {
-                            vec![(Id::default(), 0)]
-                        } else {
-                            Vec::new()
-                        },
-                    );
+                    let response = self.client.head(url.clone()).send().await?;
+                    let status = response.status();
+                    // a redirect that was not followed says nothing about the config
+                    if status.is_informational() || status.is_redirection() {
+                        _ = successful(response)?;
+                    }
+                    return Ok(if status.is_success() {
+                        vec![(Id::default(), 0)]
+                    } else {
+                        Vec::new()
+                    });
                 }
 
-                let list = self
+                let response = self
                     .client
                     .get(url.clone())
                     .header("Accept", "application/vnd.x.restic.rest.v2")
                     .send()
-                    .await?
-                    .error_for_status()?
+                    .await?;
+                let list = successful(response)?
                     .json::<Option<Vec<ListEntry>>>() // use Option to  handle null json value
                     .await?
                     .unwrap_or_default();
@@ -293,13 +370,9 @@ impl ReadBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                self.client
-                    .get(url.clone())
-                    .send()
-                    .await?
-                    .error_for_status()?
+                Ok(successful(self.client.get(url.clone()).send().await?)?
                     .bytes()
-                    .await
+                    .await?)
             })
         })
         .map_err(construct_backoff_error)
@@ -339,14 +412,13 @@ impl ReadBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                self.client
+                let response = self
+                    .client
                     .get(url.clone())
                     .header("Range", header_value.clone())
                     .send()
-                    .await?
-                    .error_for_status()?
-                    .bytes()
-                    .await
+                    .await?;
+                Ok(successful(response)?.bytes().await?)
             })
         })
         .map_err(construct_backoff_error)
@@ -394,12 +466,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = self
-                    .client
-                    .post(url.clone())
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                _ = successful(self.client.post(url.clone()).send().await?)?;
                 Ok(())
             })
         })
@@ -443,14 +510,14 @@ impl WriteBackend for RestBackend {
             );
             let body = Body::wrap_stream(stream);
             runtime().block_on(async {
-                _ = self
+                let response = self
                     .client
                     .post(url.clone())
                     .header(CONTENT_LENGTH, length)
                     .body(body)
                     .send()
-                    .await?
-                    .error_for_status()?;
+                    .await?;
+                _ = successful(response)?;
                 Ok(())
             })
         })
@@ -476,12 +543,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = self
-                    .client
-                    .delete(url.clone())
-                    .send()
-                    .await?
-                    .error_for_status()?;
+                _ = successful(self.client.delete(url.clone()).send().await?)?;
                 Ok(())
             })
         })
@@ -548,6 +610,96 @@ mod tests {
             !headers[0]
                 .iter()
                 .any(|h| h.starts_with("transfer-encoding"))
+        );
+    }
+
+    /// Serves every connection with the answer `answer` gives a request's method, and sends
+    /// each request's line, as `METHOD /path`, to the returned channel.
+    fn serve(answer: fn(&str) -> &'static str) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests, received) = mpsc::channel();
+        let _server = thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                _ = reader.read_line(&mut request_line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    _ = reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                }
+                _ = std::io::copy(&mut reader.by_ref().take(length), &mut std::io::sink()).unwrap();
+                let mut parts = request_line.split_whitespace();
+                let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                requests.send(format!("{method} {path}")).unwrap();
+                let response = format!(
+                    "HTTP/1.1 {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    answer(method)
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (addr, received)
+    }
+
+    #[test]
+    fn write_answered_by_a_redirect_fails_and_is_not_retried() {
+        // a proxy that redirects writes elsewhere, as one redirecting http to https does
+        let (addr, received) = serve(|method| match method {
+            "GET" | "HEAD" => "200 OK",
+            _ => "308 Permanent Redirect\r\nlocation: https://elsewhere.invalid/repo/",
+        });
+        let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+
+        let result = backend.write_bytes(
+            FileType::Pack,
+            &Id::default(),
+            false,
+            BytesList::from(vec![1u8; 1024]),
+        );
+
+        let err = result.expect_err("a write the server redirected stored nothing");
+        let message = err.to_string();
+        assert!(message.contains("308"), "{message}");
+        assert!(
+            message.contains("https://elsewhere.invalid/repo/"),
+            "{message}"
+        );
+        let requests: Vec<_> = received.try_iter().collect();
+        assert_eq!(requests.len(), 1, "a redirect is not retried: {requests:?}");
+        assert!(requests[0].starts_with("POST /data/"), "{requests:?}");
+    }
+
+    #[test]
+    fn read_answered_by_a_redirect_without_location_fails() {
+        // a redirect without a `Location` cannot be followed, so it is the final answer
+        let (addr, _received) = serve(|_| "308 Permanent Redirect");
+        let options = BTreeMap::from([("retry".to_string(), "off".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+
+        assert!(backend.read_full(FileType::Index, &Id::default()).is_err());
+        assert!(
+            backend
+                .read_partial(FileType::Pack, &Id::default(), false, 0, 10)
+                .is_err()
+        );
+        assert!(backend.list_with_size(FileType::Snapshot).is_err());
+        assert!(backend.list_with_size(FileType::Config).is_err());
+        assert!(backend.create().is_err());
+        assert!(
+            backend
+                .remove(FileType::Pack, &Id::default(), false)
+                .is_err()
         );
     }
 
