@@ -12,8 +12,8 @@ use tempfile::tempdir;
 
 use rustic_core::{
     BackupOptions, BytesList, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus,
-    KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend, Repository,
-    RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
+    KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend, RepairIndexOptions,
+    Repository, RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
@@ -220,4 +220,23 @@ fn prune_plan_accepts_a_backup_written_during_its_index_read() -> Result<()> {
     let plan = repo.prune_plan(&opts)?;
     repo.prune(&opts, plan)?;
     every_file_reads(&client(storage, &key)?.to_indexed()?)
+}
+
+/// A backup that writes a pack after repair index lists the packs, and
+/// its index file before repair lists the index files, keeps its pack indexed.
+#[test]
+fn repair_index_keeps_a_pack_written_between_its_listings() -> Result<()> {
+    let (hooked, first, second, key) = two_clients(&["a"])?;
+    let storage = hooked.inner.clone();
+
+    // The second client's backup runs right after repair lists the packs.
+    hooked.after_listing(FileType::Pack, move || {
+        _ = backup(second, "b").expect("the second client's backup");
+    });
+    first.repair_index(&RepairIndexOptions::default(), false)?;
+
+    let packs = storage.list(FileType::Pack)?.len();
+    assert_eq!(packs, 4, "both backups' data and tree packs exist");
+    let after = client(storage, &key)?.to_indexed()?;
+    every_file_reads(&after)
 }
