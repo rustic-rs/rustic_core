@@ -69,7 +69,7 @@ pub struct RestoreOptions {
     #[cfg_attr(feature = "clap", clap(long))]
     pub sparse: Option<SparseRestore>,
 
-    /// What to do with files which already exist in the destination, like restic`s
+    /// What to do with files which already exist in the destination, like restic's
     /// `--overwrite`. Default: `if-changed` (`always` with `--verify-existing`).
     #[cfg_attr(
         feature = "clap",
@@ -77,7 +77,7 @@ pub struct RestoreOptions {
     )]
     pub overwrite: Option<OverwriteMode>,
 
-    /// Verify the content of the restored files after the restore, like restic`s `--verify`
+    /// Verify the content of the restored files after the restore, like restic's `--verify`
     #[cfg_attr(feature = "clap", clap(long))]
     pub verify: bool,
 }
@@ -586,17 +586,17 @@ pub(crate) fn verify_restore<S: IndexedFull>(
                 return Err(std::io::Error::other("expected a regular file"));
             }
             let mut options = std::fs::OpenOptions::new();
-            options.read(true);
+            let _ = options.read(true);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt as _;
-                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+                let _ = options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
             }
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt as _;
                 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                let _ = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
             }
             let file = options.open(&full)?;
             if !file.metadata()?.is_file() {

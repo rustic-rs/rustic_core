@@ -50,7 +50,9 @@ use crate::{
             snapshots::{RepairSnapshotsOptions, repair_snapshots},
         },
         repoinfo::{IndexInfos, RepoFileInfos},
-        restore::{RestoreOptions, RestorePlan, collect_and_prepare, restore_repository, verify_restore},
+        restore::{
+            RestoreOptions, RestorePlan, collect_and_prepare, restore_repository, verify_restore,
+        },
         rewrite::{RewriteOptions, rewrite_snapshots, rewrite_snapshots_and_trees},
     },
     crypto::aespoly1305::Key,
