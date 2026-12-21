@@ -101,7 +101,7 @@ pub struct LocalSourceFilterOptions {
     #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
     pub exclude_if_present: Vec<String>,
 
-    /// Exclude directory contents when a regular file named FILE starts with HEADER.
+    /// Exclude directory contents when a regular file named exactly FILE starts with HEADER.
     /// Keep the directory and its marker. Can be specified multiple times.
     #[cfg_attr(feature = "clap", clap(long, value_name = "FILE=HEADER"))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
@@ -188,7 +188,11 @@ impl ExcludeTag {
             }
         }
         match self.matches_header(&path) {
-            Ok(true) => true,
+            // A case-insensitive lookup or a short-name alias may resolve to an
+            // entry whose name the walker would not recognize as the marker.
+            Ok(true) => dir.read_dir().is_ok_and(|mut entries| {
+                entries.any(|entry| entry.is_ok_and(|entry| entry.file_name() == self.filename))
+            }),
             Ok(false) => {
                 warn!(
                     "tag file {} does not start with the expected header, not excluding",
@@ -784,6 +788,19 @@ mod exclude_tag_tests {
         let got = names(&src, dir.path());
         assert!(got.contains(&"marked/marker".to_string()));
         assert!(!got.contains(&"marked/data".to_string()));
+        assert!(got.contains(&"plain/data".to_string()));
+    }
+
+    #[test]
+    fn signed_marker_requires_the_exact_file_name() {
+        let dir = tree();
+        std::fs::write(dir.path().join("plain/Marker"), b"abc").unwrap();
+        let opts = LocalSourceFilterOptions {
+            exclude_if_present_with_header: vec!["marker=abc".into()],
+            ..Default::default()
+        };
+        let got = names(&source(dir.path(), &opts), dir.path());
+        assert!(got.contains(&"plain/Marker".to_string()));
         assert!(got.contains(&"plain/data".to_string()));
     }
 
