@@ -160,6 +160,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Rewriter<'a, BE, I> {
 #[derive(Debug, Default, Clone, Copy, Add)]
 pub struct Summary {
     pub files: u64,
+    pub regular_files: u64,
     pub size: u64,
     pub dirs: u64,
 }
@@ -177,11 +178,14 @@ impl Summary {
     ///
     /// * `node` - the node to update the summary with
     pub fn update(&mut self, node: &Node) {
-        // like restic: only regular files count as files (symlinks, devices etc. do not)
         if node.is_dir() {
             self.dirs += 1;
-        } else if node.is_file() {
+        } else {
             self.files += 1;
+        }
+
+        if node.is_file() {
+            self.regular_files += 1;
             self.size += node.meta.size;
         }
     }

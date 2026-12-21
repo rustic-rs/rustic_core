@@ -9,7 +9,7 @@ use crate::{
         modify::ModifierChange,
         rewrite::{RewriteTreesOptions, Rewriter},
     },
-    repofile::{SnapshotFile, SnapshotModification},
+    repofile::{SnapshotFile, SnapshotModification, SnapshotSummary},
 };
 
 /// Options for rewrite
@@ -64,6 +64,7 @@ pub(crate) fn rewrite_snapshots_and_trees<S: IndexedFull>(
     let snapshots: Vec<_> = snapshots
         .into_iter()
         .map(|mut sn| {
+            let original_time = sn.time.clone();
             #[allow(clippy::useless_let_if_seq)] // false positive lint
             let mut changed = sn.modify(&opts.modification)?;
 
@@ -75,18 +76,25 @@ pub(crate) fn rewrite_snapshots_and_trees<S: IndexedFull>(
             }
 
             if let Some(summary) = rewriter.summary(&sn.tree) {
-                let mut snap_summary = sn.summary.clone().unwrap_or_default();
-                snap_summary.total_files_processed = summary.files;
-                snap_summary.total_bytes_processed = summary.size;
-                snap_summary.total_dirs_processed = summary.dirs;
-                // like restic, only the processed files and bytes decide; the dir count is
-                // compared only when the old summary has one (restic does not write it)
-                changed |= sn.summary.as_ref().is_none_or(|sum| {
-                    sum.total_files_processed != snap_summary.total_files_processed
-                        || sum.total_bytes_processed != snap_summary.total_bytes_processed
-                        || (sum.total_dirs_processed != 0
-                            && sum.total_dirs_processed != snap_summary.total_dirs_processed)
+                let mut snap_summary = sn.summary.clone().unwrap_or_else(|| SnapshotSummary {
+                    backup_start: original_time.clone(),
+                    backup_end: original_time,
+                    ..Default::default()
                 });
+                // Rustic includes special nodes in its file counts. Restic counts regular files.
+                let tracks_dirs = sn.program_version.starts_with("rustic ")
+                    || snap_summary.total_dirs_processed != 0;
+                snap_summary.total_files_processed =
+                    if tracks_dirs && !sn.program_version.starts_with("restic ") {
+                        summary.files
+                    } else {
+                        summary.regular_files
+                    };
+                snap_summary.total_bytes_processed = summary.size;
+                if tracks_dirs {
+                    snap_summary.total_dirs_processed = summary.dirs;
+                }
+                changed |= sn.summary.as_ref() != Some(&snap_summary);
                 sn.summary = Some(snap_summary);
             }
 
