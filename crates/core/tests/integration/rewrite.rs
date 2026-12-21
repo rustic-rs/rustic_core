@@ -129,8 +129,10 @@ fn test_rewrite_summary(
     let repo = set_up_repo?.to_indexed_ids()?;
     let backup_opts = BackupOptions::default().as_path(PathBuf::from("test"));
     let original_time = "2024-06-19T10:00:00Z[UTC]".parse::<ZonedDateTime>()?;
-    let mut snapshot = SnapshotFile::default();
-    snapshot.time = original_time.clone();
+    let snapshot = SnapshotFile {
+        time: original_time.clone(),
+        ..SnapshotFile::default()
+    };
     let snapshot = repo.backup(&backup_opts, &source.path_list(), snapshot)?;
     let repo = repo.to_indexed()?;
     let tree_opts = RewriteTreesOptions::default();
@@ -138,9 +140,9 @@ fn test_rewrite_summary(
 
     let symlink = repo.node_from_path(snapshot.tree, Path::new("test/0/tests/testfile-symlink"))?;
     assert!(symlink.is_symlink());
-    assert!(
-        repo.rewrite_snapshots_and_trees(vec![snapshot.clone()], &opts, &tree_opts)?
-            .is_empty()
+    assert_eq!(
+        repo.rewrite_snapshots_and_trees(vec![snapshot.clone()], &opts, &tree_opts)?,
+        Vec::<SnapshotFile>::new()
     );
 
     let mut incorrect = snapshot.clone();
@@ -156,9 +158,9 @@ fn test_rewrite_summary(
     let summary = restic.summary.as_mut().unwrap();
     summary.total_dirs_processed = 0;
     summary.total_files_processed = native_count - 1;
-    assert!(
-        repo.rewrite_snapshots_and_trees(vec![restic.clone()], &opts, &tree_opts)?
-            .is_empty()
+    assert_eq!(
+        repo.rewrite_snapshots_and_trees(vec![restic.clone()], &opts, &tree_opts)?,
+        Vec::<SnapshotFile>::new()
     );
 
     restic.program_version.clear();
@@ -179,9 +181,9 @@ fn test_rewrite_summary(
     assert_eq!(summary.backup_start, original_time);
     assert_eq!(summary.backup_end, original_time);
 
-    assert!(
-        repo.rewrite_snapshots_and_trees(rebuilt, &opts, &tree_opts)?
-            .is_empty()
+    assert_eq!(
+        repo.rewrite_snapshots_and_trees(rebuilt, &opts, &tree_opts)?,
+        Vec::<SnapshotFile>::new()
     );
     Ok(())
 }
