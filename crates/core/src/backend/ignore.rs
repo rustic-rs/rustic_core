@@ -174,11 +174,12 @@ impl ExcludeTag {
 
     /// Returns true if `dir` contains this tag file (with matching header, if one is given).
     ///
-    /// Like restic, the tag file itself is checked with `lstat` (a dangling symlink counts as
-    /// present), and any error other than "not found" is reported and does not exclude.
+    /// A marker without a header is checked with `lstat`. Reading a header requires a
+    /// regular file, so a link or named pipe cannot make the scan wait for input.
     fn is_present_in(&self, dir: &Path) -> bool {
         let path = dir.join(&self.filename);
         match path.symlink_metadata() {
+            Ok(metadata) if self.header.is_some() && !metadata.is_file() => return false,
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
             Err(err) => {
@@ -642,6 +643,20 @@ mod exclude_tag_tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn header_marker_does_not_follow_symlinks() {
+        let dir = tree();
+        let marker = dir.path().join("badcache/CACHEDIR.TAG");
+        std::fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink("../cache/CACHEDIR.TAG", &marker).unwrap();
+
+        let opts = LocalSourceFilterOptions {
+            exclude_caches: true,
+            ..Default::default()
+        };
+        assert!(names(&source(dir.path(), &opts)).contains(&"badcache/data".to_string()));
+    }
     #[test]
     fn exclude_if_present_keeps_dir_and_tag_like_restic() {
         let dir = tree();
