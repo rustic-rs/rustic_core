@@ -3,9 +3,10 @@ pub use mapper::LocalSourceSaveOptions;
 
 use std::{
     ffi::OsString,
-    fs::File,
+    fs::{File, Metadata, OpenOptions},
     io::Read,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use bytesize::ByteSize;
@@ -57,6 +58,12 @@ pub(crate) type IgnoreResult<T> = Result<T, IgnoreErrorKind>;
 pub struct LocalSource {
     /// The walk builder.
     builder: WalkBuilder,
+    /// Literal markers that exclude the directory itself.
+    exclude_if_present: Vec<String>,
+    /// Signed markers that exclude directory contents.
+    exclude_tags: Vec<ExcludeTag>,
+    /// Extended attributes that exclude an entry.
+    exclude_if_xattr: Vec<OsString>,
     /// The save options to use.
     save_opts: LocalSourceSaveOptions,
 }
@@ -89,19 +96,24 @@ pub struct LocalSourceFilterOptions {
     #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
     pub custom_ignorefiles: Vec<String>,
 
-    /// Exclude contents of directories containing this filename (can be specified multiple times).
-    ///
-    /// Use `FILE:HEADER` to only exclude if the file starts with the given header.
-    /// As in restic, the directory itself and the tag file are kept.
-    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE[:HEADER]"))]
+    /// Exclude contents of directories containing this filename (can be specified multiple times)
+    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE"))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
     pub exclude_if_present: Vec<String>,
 
+    /// Exclude directory contents when a regular file named FILE starts with HEADER.
+    /// Keep the directory and its marker. Can be specified multiple times.
+    #[cfg_attr(feature = "clap", clap(long, value_name = "FILE=HEADER"))]
+    #[cfg_attr(feature = "merge", merge(strategy = conflate::vec::overwrite_empty))]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude_if_present_with_header: Vec<String>,
+
     /// Exclude contents of cache directories marked by a valid `CACHEDIR.TAG` file
     /// (see <https://bford.info/cachedir/>). Same as
-    /// `--exclude-if-present "CACHEDIR.TAG:Signature: 8a477f597d28d172789f06886806bc55"`.
+    /// `--exclude-if-present-with-header "CACHEDIR.TAG=Signature: 8a477f597d28d172789f06886806bc55"`.
     #[cfg_attr(feature = "clap", clap(long))]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::bool::overwrite_false))]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub exclude_caches: bool,
 
     /// Exclude files/directories having the given extended attribute set (can be specified multiple times)
@@ -121,65 +133,50 @@ pub struct LocalSourceFilterOptions {
     pub exclude_larger_than: Option<ByteSize>,
 }
 
-/// A tag file given by `--exclude-if-present` or `--exclude-caches`.
+/// A regular file with a signature marking directory contents for exclusion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExcludeTag {
     /// Name of the tag file
     filename: OsString,
-    /// Header the tag file must start with (if any)
-    header: Option<Vec<u8>>,
+    /// Header the tag file must start with
+    header: Vec<u8>,
 }
 
 impl ExcludeTag {
-    /// Signature of a valid `CACHEDIR.TAG`, see <https://bford.info/cachedir/>
-    const CACHEDIR_HEADER: &'static str = "Signature: 8a477f597d28d172789f06886806bc55";
-
-    /// Parse `FILE[:HEADER]`, as restic does: split at the first `:`.
-    ///
-    /// # Errors
-    ///
-    /// * If the file name is empty, absolute, or contains `.` or `..` components
-    ///   (restic rejects an empty name too; an absolute name would match every directory).
+    /// Parse a single file name and nonempty header separated by the first `=`.
     fn parse(s: &str) -> RusticResult<Self> {
-        let (file, header) = match s.split_once(':') {
-            Some((file, header)) => (
-                file,
-                (!header.is_empty()).then(|| header.as_bytes().to_vec()),
-            ),
-            None => (s, None),
-        };
-        let valid = !file.is_empty()
-            && Path::new(file)
-                .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)));
-        if !valid {
-            return Err(RusticError::new(
-                ErrorKind::InvalidInput,
-                "Invalid name `{name}` for an exclusion tag file: it must be a relative file name.",
+        if let Some((filename, header)) = s.split_once('=')
+            && !header.is_empty()
+            && !filename.contains(['/', '\\', ':', '\0'])
+            && matches!(
+                Path::new(filename).components().next(),
+                Some(std::path::Component::Normal(_))
             )
-            .attach_context("name", s.to_string()));
+        {
+            return Ok(Self {
+                filename: filename.into(),
+                header: header.as_bytes().to_vec(),
+            });
         }
-        Ok(Self {
-            filename: OsString::from(file),
-            header,
-        })
+
+        Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "Invalid signed exclusion marker. Use FILE=HEADER with a single file name and a nonempty header.",
+        ))
     }
 
     fn cachedir() -> Self {
         Self {
             filename: OsString::from("CACHEDIR.TAG"),
-            header: Some(Self::CACHEDIR_HEADER.as_bytes().to_vec()),
+            header: cachedir::HEADER.to_vec(),
         }
     }
 
-    /// Returns true if `dir` contains this tag file (with matching header, if one is given).
-    ///
-    /// A marker without a header is checked with `lstat`. Reading a header requires a
-    /// regular file, so a link or named pipe cannot make the scan wait for input.
+    /// Returns true if `dir` contains a regular marker with the expected header.
     fn is_present_in(&self, dir: &Path) -> bool {
         let path = dir.join(&self.filename);
         match path.symlink_metadata() {
-            Ok(metadata) if self.header.is_some() && !metadata.is_file() => return false,
+            Ok(metadata) if !is_regular_marker(&metadata) => return false,
             Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
             Err(err) => {
@@ -190,13 +187,9 @@ impl ExcludeTag {
                 return false;
             }
         }
-        let Some(header) = &self.header else {
-            return true;
-        };
-        let mut buf = vec![0; header.len()];
-        match File::open(&path).and_then(|mut f| f.read_exact(&mut buf)) {
-            Ok(()) if &buf == header => true,
-            Ok(()) => {
+        match self.matches_header(&path) {
+            Ok(true) => true,
+            Ok(false) => {
                 warn!(
                     "tag file {} does not start with the expected header, not excluding",
                     path.display()
@@ -212,7 +205,51 @@ impl ExcludeTag {
             }
         }
     }
+
+    fn matches_header(&self, path: &Path) -> std::io::Result<bool> {
+        let mut options = OpenOptions::new();
+        _ = options.read(true);
+
+        // The entry can change between the metadata check and open.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+
+            use nix::fcntl::OFlag;
+
+            _ = options.custom_flags((OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK).bits());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            _ = options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+
+        let mut file = options.open(path)?;
+        if !is_regular_marker(&file.metadata()?) {
+            return Ok(false);
+        }
+        let mut buf = vec![0; self.header.len()];
+        file.read_exact(&mut buf)?;
+        Ok(buf == self.header)
+    }
 }
+
+fn is_regular_marker(metadata: &Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
 impl LocalSource {
     /// Create a local source from [`LocalSourceSaveOptions`], [`LocalSourceFilterOptions`] and backup path(s).
     ///
@@ -228,8 +265,9 @@ impl LocalSource {
     ///
     /// # Errors
     ///
-    /// * If the a glob pattern could not be added to the override builder.
+    /// * If a glob pattern could not be added to the override builder.
     /// * If a glob file could not be read.
+    /// * If a signed exclusion marker is not a single file name with a nonempty header.
     #[allow(clippy::too_many_lines)]
     pub fn new(
         save_opts: LocalSourceSaveOptions,
@@ -261,13 +299,13 @@ impl LocalSource {
             .max_filesize(filter_opts.exclude_larger_than.map(|s| s.as_u64()))
             .overrides(overrides);
 
-        let mut exclude_if_present: Vec<ExcludeTag> = filter_opts
-            .exclude_if_present
+        let mut exclude_tags: Vec<ExcludeTag> = filter_opts
+            .exclude_if_present_with_header
             .iter()
             .map(|s| ExcludeTag::parse(s))
             .collect::<RusticResult<_>>()?;
         if filter_opts.exclude_caches {
-            exclude_if_present.push(ExcludeTag::cachedir());
+            exclude_tags.push(ExcludeTag::cachedir());
         }
         let exclude_if_xattr: Vec<OsString> = filter_opts
             .exclude_if_xattr
@@ -284,46 +322,63 @@ impl LocalSource {
             }
         }
 
-        let needs_entry_filter = !exclude_if_present.is_empty() || !exclude_if_xattr.is_empty();
+        Ok(Self {
+            builder: walk_builder,
+            exclude_if_present: filter_opts.exclude_if_present.clone(),
+            exclude_tags,
+            exclude_if_xattr,
+            save_opts,
+        })
+    }
 
-        if needs_entry_filter {
-            // Which tags are present in a directory, checked once per directory (like restic's
-            // rejection cache), so a directory with many entries costs one lookup per tag.
-            let tags_in_dir: std::sync::Mutex<std::collections::HashMap<PathBuf, Vec<bool>>> =
-                std::sync::Mutex::default();
-            _ = walk_builder.filter_entry(move |entry| {
-                // exclude-if-present: skip the contents of directories containing a tag file,
-                // but keep the directory itself and the tag file (same as restic)
-                if !exclude_if_present.is_empty()
+    fn walk(&self) -> Walk {
+        if self.exclude_if_present.is_empty()
+            && self.exclude_tags.is_empty()
+            && self.exclude_if_xattr.is_empty()
+        {
+            return self.builder.build();
+        }
+
+        let exclude_if_present = self.exclude_if_present.clone();
+        let exclude_tags = self.exclude_tags.clone();
+        #[cfg(not(any(windows, target_os = "openbsd")))]
+        let exclude_if_xattr = self.exclude_if_xattr.clone();
+
+        // The sequential walker is depth first. Cache decisions only for ancestors of
+        // the current entry and never share them between size and archive walks.
+        let parent_tags: Mutex<Vec<(PathBuf, Vec<bool>)>> = Mutex::default();
+        self.builder
+            .clone()
+            .filter_entry(move |entry| {
+                if entry.file_type().is_some_and(|ty| ty.is_dir())
+                    && exclude_if_present
+                        .iter()
+                        .any(|file| entry.path().join(file).exists())
+                {
+                    return false;
+                }
+
+                if !exclude_tags.is_empty()
                     && entry.depth() > 0
                     && let Some(parent) = entry.path().parent()
                 {
-                    let present = {
-                        let mut cache = tags_in_dir
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        cache
-                            .entry(parent.to_path_buf())
-                            .or_insert_with(|| {
-                                exclude_if_present
-                                    .iter()
-                                    .map(|tag| tag.is_present_in(parent))
-                                    .collect()
-                            })
-                            .clone()
-                    };
-                    if exclude_if_present
-                        .iter()
-                        .zip(present)
-                        .any(|(tag, present)| {
-                            present && entry.file_name() != tag.filename.as_os_str()
-                        })
-                    {
+                    let mut cache = parent_tags
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    cache.resize_with(entry.depth(), Default::default);
+                    let (cached_path, present) = &mut cache[entry.depth() - 1];
+                    if cached_path != parent || present.is_empty() {
+                        parent.clone_into(cached_path);
+                        present.clear();
+                        present.extend(exclude_tags.iter().map(|tag| tag.is_present_in(parent)));
+                    }
+                    if exclude_tags.iter().zip(present).any(|(tag, present)| {
+                        *present && entry.file_name() != tag.filename.as_os_str()
+                    }) {
                         return false;
                     }
                 }
 
-                // exclude-if-xattr: skip entries that have a matching xattr
                 #[cfg(not(any(windows, target_os = "openbsd")))]
                 if xattr::SUPPORTED_PLATFORM && !exclude_if_xattr.is_empty() {
                     match xattr::list(entry.path()) {
@@ -342,12 +397,8 @@ impl LocalSource {
                 }
 
                 true
-            });
-        }
-
-        let builder = walk_builder;
-
-        Ok(Self { builder, save_opts })
+            })
+            .build()
     }
 }
 
@@ -395,7 +446,7 @@ impl ReadSource for LocalSource {
     /// * If the size could not be determined.
     fn size(&self) -> RusticResult<Option<u64>> {
         let mut size = 0;
-        for entry in self.builder.build() {
+        for entry in self.walk() {
             if let Err(err) = entry.and_then(|e| e.metadata()).map(|m| {
                 size += if m.is_dir() { 0 } else { m.len() };
             }) {
@@ -412,7 +463,7 @@ impl ReadSource for LocalSource {
     /// An iterator over the entries of the local source.
     fn entries(&self) -> Self::Iter {
         LocalSourceWalker {
-            walker: self.builder.build(),
+            walker: self.walk(),
             save_opts: self.save_opts,
         }
     }
@@ -545,16 +596,13 @@ mod tests {
 mod exclude_tag_tests {
     use super::*;
 
-    fn names(src: &LocalSource) -> Vec<String> {
-        let root = src.builder.build().next().unwrap().unwrap().into_path();
+    fn names(src: &LocalSource, root: &Path) -> Vec<String> {
         let mut v: Vec<String> = src
-            .builder
-            .build()
-            .filter_map(Result::ok)
-            .filter(|e| e.depth() > 0)
+            .entries()
             .map(|e| {
-                e.path()
-                    .strip_prefix(&root)
+                e.unwrap()
+                    .path
+                    .strip_prefix(root)
                     .unwrap()
                     .to_string_lossy()
                     .replace('\\', "/")
@@ -594,29 +642,31 @@ mod exclude_tag_tests {
     #[test]
     fn parse_file_and_header() {
         assert_eq!(
-            ExcludeTag::parse("a.tag").unwrap(),
+            ExcludeTag::parse("a.tag=Sig: x=y").unwrap(),
             ExcludeTag {
                 filename: "a.tag".into(),
-                header: None
-            }
-        );
-        assert_eq!(
-            ExcludeTag::parse("a.tag:Sig: x").unwrap(),
-            ExcludeTag {
-                filename: "a.tag".into(),
-                header: Some(b"Sig: x".to_vec())
+                header: b"Sig: x=y".to_vec()
             }
         );
     }
 
     #[test]
-    fn reject_empty_or_absolute_tag_names() {
-        for bad in ["", ":Sig", "/etc/passwd", "..", "./x"] {
+    fn reject_invalid_signed_markers() {
+        for bad in [
+            "",
+            "=Sig",
+            "tag",
+            "tag=",
+            "/etc/passwd=Sig",
+            "..=Sig",
+            "./x=Sig",
+            "sub/tag=Sig",
+            r"sub\tag=Sig",
+            r"C:\x=Sig",
+            "tag\0=Sig",
+        ] {
             assert!(ExcludeTag::parse(bad).is_err(), "{bad:?} must be rejected");
         }
-        // like restic, split at the first ':' - this is file "C" with header "\x"
-        assert!(ExcludeTag::parse(r"C:\x").is_ok());
-        assert!(ExcludeTag::parse("sub/tag").is_ok());
     }
 
     #[test]
@@ -627,7 +677,7 @@ mod exclude_tag_tests {
             ..Default::default()
         };
         assert_eq!(
-            names(&source(dir.path(), &opts)),
+            names(&source(dir.path(), &opts), dir.path()),
             [
                 "badcache",
                 "badcache/CACHEDIR.TAG",
@@ -640,6 +690,11 @@ mod exclude_tag_tests {
                 "plain",
                 "plain/data",
             ]
+        );
+        let cache_dir = dir.path().join("cache");
+        assert_eq!(
+            names(&source(&cache_dir, &opts), &cache_dir),
+            ["CACHEDIR.TAG"]
         );
     }
 
@@ -655,36 +710,115 @@ mod exclude_tag_tests {
             exclude_caches: true,
             ..Default::default()
         };
-        assert!(names(&source(dir.path(), &opts)).contains(&"badcache/data".to_string()));
+        assert!(
+            names(&source(dir.path(), &opts), dir.path()).contains(&"badcache/data".to_string())
+        );
+        assert!(ExcludeTag::cachedir().matches_header(&marker).is_err());
     }
+
+    #[cfg(unix)]
     #[test]
-    fn exclude_if_present_keeps_dir_and_tag_like_restic() {
+    fn header_marker_does_not_read_named_pipes() {
+        let dir = tree();
+        let marker = dir.path().join("badcache/CACHEDIR.TAG");
+        std::fs::remove_file(&marker).unwrap();
+        nix::unistd::mkfifo(&marker, nix::sys::stat::Mode::S_IRUSR).unwrap();
+
+        let opts = LocalSourceFilterOptions {
+            exclude_caches: true,
+            ..Default::default()
+        };
+        assert!(
+            names(&source(dir.path(), &opts), dir.path()).contains(&"badcache/data".to_string())
+        );
+        assert!(!ExcludeTag::cachedir().matches_header(&marker).unwrap());
+    }
+
+    #[test]
+    fn legacy_marker_drops_the_directory() {
         let dir = tree();
         let opts = LocalSourceFilterOptions {
             exclude_if_present: vec![".nobackup".into()],
             ..Default::default()
         };
-        let got = names(&source(dir.path(), &opts));
-        assert!(got.contains(&"marked".to_string()));
-        assert!(got.contains(&"marked/.nobackup".to_string()));
-        assert!(!got.contains(&"marked/data".to_string()));
+        let got = names(&source(dir.path(), &opts), dir.path());
+        assert!(!got.iter().any(|name| name.starts_with("marked")));
         assert!(got.contains(&"cache/data".to_string()));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn two_tags_in_one_dir_exclude_each_other_like_restic() {
-        // restic 0.19.1 drops both tag files when two different tags sit in the same
-        // directory: each one is "another tag's directory content".
+    fn legacy_marker_accepts_a_literal_colon_and_follows_symlinks() {
         let dir = tempfile::tempdir().unwrap();
-        let d = dir.path().join("two");
+        let d = dir.path().join("sub");
         std::fs::create_dir(&d).unwrap();
-        for f in ["T1", "T2", "data"] {
-            std::fs::write(d.join(f), b"").unwrap();
-        }
+        std::fs::write(d.join("data"), b"").unwrap();
+        std::os::unix::fs::symlink("target", d.join("tag:legacy")).unwrap();
         let opts = LocalSourceFilterOptions {
-            exclude_if_present: vec!["T1".into(), "T2".into()],
+            exclude_if_present: vec!["tag:legacy".into()],
             ..Default::default()
         };
-        assert_eq!(names(&source(dir.path(), &opts)), ["two"]);
+        let src = source(dir.path(), &opts);
+        assert!(names(&src, dir.path()).contains(&"sub/data".to_string()));
+        std::fs::write(d.join("target"), b"").unwrap();
+        assert!(names(&src, dir.path()).is_empty());
+    }
+
+    #[test]
+    fn signed_marker_requires_a_regular_file_and_fresh_header() {
+        let dir = tree();
+        let marker = dir.path().join("marked/marker");
+        std::fs::create_dir(&marker).unwrap();
+        let opts = LocalSourceFilterOptions {
+            exclude_if_present_with_header: vec!["marker=abc".into()],
+            ..Default::default()
+        };
+        let src = source(dir.path(), &opts);
+        assert!(names(&src, dir.path()).contains(&"marked/data".to_string()));
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, b"ab").unwrap();
+        assert!(names(&src, dir.path()).contains(&"marked/data".to_string()));
+
+        assert!(src.size().unwrap().is_some());
+        std::fs::write(&marker, b"abc suffix").unwrap();
+        let got = names(&src, dir.path());
+        assert!(got.contains(&"marked/marker".to_string()));
+        assert!(!got.contains(&"marked/data".to_string()));
+        assert!(got.contains(&"plain/data".to_string()));
+    }
+
+    #[test]
+    fn matching_signed_markers_exclude_each_other_like_restic() {
+        let dir = tree();
+        std::fs::write(dir.path().join("cache/T2"), b"abc").unwrap();
+        let opts = LocalSourceFilterOptions {
+            exclude_caches: true,
+            exclude_if_present_with_header: vec!["T2=abc".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&source(dir.path(), &opts), dir.path())
+                .into_iter()
+                .filter(|name| name.starts_with("cache"))
+                .collect::<Vec<_>>(),
+            ["cache"]
+        );
+    }
+
+    #[test]
+    fn default_config_omits_new_options() {
+        let default = toml::to_string(&LocalSourceFilterOptions::default()).unwrap();
+        assert!(!default.contains("exclude-caches"));
+        assert!(!default.contains("exclude-if-present-with-header"));
+        assert!(default.contains("exclude-if-present = []"));
+
+        let opts: LocalSourceFilterOptions =
+            toml::from_str("exclude-caches = true\nexclude-if-present-with-header = ['tag=abc']")
+                .unwrap();
+        assert!(opts.exclude_caches);
+        assert_eq!(opts.exclude_if_present_with_header, ["tag=abc"]);
+        let rendered = toml::to_string(&opts).unwrap();
+        assert!(rendered.contains("exclude-caches = true"));
+        assert!(rendered.contains("exclude-if-present-with-header"));
     }
 }
