@@ -686,6 +686,8 @@ impl<S: Open> Repository<S> {
 
     /// Get the contents of a file as stored, without decryption (key files, pack files).
     ///
+    /// The ID can be given as a unique prefix. This loads the whole file into memory.
+    ///
     /// # Errors
     ///
     /// * If the id is invalid, not found or not unique, or the file cannot be read.
@@ -1787,11 +1789,13 @@ impl<S: IndexedFull> Repository<S> {
         commands::cat::cat_blob(self, tpe, id)
     }
 
-    /// Get the decrypted contents of a data or tree blob, whichever has this id.
+    /// Get the decrypted contents of a blob by its full 64-character hexadecimal ID.
+    ///
+    /// Data blobs are looked up first, then tree blobs.
     ///
     /// # Errors
     ///
-    /// * If the id is invalid or no blob with this id is in the index.
+    /// * If the ID is invalid, the blob is missing from the index, or it cannot be read.
     pub fn cat_blob_any(&self, id: &str) -> RusticResult<Bytes> {
         commands::cat::cat_blob_any(self, id)
     }

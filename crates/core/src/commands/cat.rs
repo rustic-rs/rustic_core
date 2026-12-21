@@ -7,7 +7,7 @@ use crate::{
     blob::{BlobId, BlobType, tree::Tree},
     error::{ErrorKind, RusticError, RusticResult},
     index::ReadIndex,
-    repofile::SnapshotFile,
+    repofile::{PackId, SnapshotFile},
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
 
@@ -55,6 +55,11 @@ pub(crate) fn cat_file_raw<S: Open>(
     id: &str,
 ) -> RusticResult<Bytes> {
     let id = repo.dbe().find_id(tpe, id)?;
+    if tpe == FileType::Pack {
+        // The cold backend holds both data and tree packs.
+        repo.warm_up_wait(std::iter::once(PackId::from(id)))?;
+        return repo.be_cold.read_full(tpe, &id);
+    }
     repo.dbe().read_full(tpe, &id)
 }
 
@@ -66,14 +71,14 @@ pub(crate) fn cat_file_raw<S: Open>(
 /// * If the id is invalid or no blob with this id is in the index.
 pub(crate) fn cat_blob_any<S: IndexedFull>(repo: &Repository<S>, id: &str) -> RusticResult<Bytes> {
     let id: BlobId = id.parse()?;
-    let tpe = [BlobType::Data, BlobType::Tree]
+    let entry = [BlobType::Data, BlobType::Tree]
         .into_iter()
-        .find(|tpe| repo.index().has(*tpe, &id))
+        .find_map(|tpe| repo.index().get_id(tpe, &id))
         .ok_or_else(|| {
             RusticError::new(ErrorKind::InvalidInput, "Blob `{id}` is not in the index.")
                 .attach_context("id", id.to_string())
         })?;
-    repo.index().blob_from_backend(repo.dbe(), tpe, &id)
+    entry.read_data(repo.dbe())
 }
 // TODO: Add documentation!
 ///
