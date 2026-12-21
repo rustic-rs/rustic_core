@@ -136,5 +136,9 @@ anyhow = { workspace = true }
 rstest = { workspace = true }
 toml = "1.0.3"
 
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

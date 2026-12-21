@@ -111,6 +111,17 @@ fn tls_client_cert_needs_rustls(option: &str) -> Box<RusticError> {
 }
 
 pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    if options.contains_key("http-cacert-only")
+        && (options.contains_key("http-cacert")
+            || options
+                .get("http-insecure-tls")
+                .is_some_and(|value| value == "true"))
+    {
+        return Err(RusticError::new(
+            ErrorKind::InvalidInput,
+            "http-cacert-only cannot be combined with http-cacert or http-insecure-tls=true.",
+        ));
+    }
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
@@ -169,10 +180,15 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
                     client_builder = client_builder.connect_timeout(connect_timeout);
                 }
             }
-        } else if option == "http-cacert" {
+        } else if matches!(option.as_str(), "http-cacert" | "http-cacert-only") {
             #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
             {
-                client_builder = client_builder.tls_certs_only(get_cacert(value)?);
+                let certs = get_cacert(value)?;
+                client_builder = if option == "http-cacert-only" {
+                    client_builder.tls_certs_only(certs)
+                } else {
+                    client_builder.tls_certs_merge(certs)
+                };
             }
             #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
             {
@@ -225,28 +241,204 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
     Ok(client)
 }
 
-#[cfg(all(test, any(feature = "tls-rustls", feature = "tls-native")))]
+#[cfg(all(test, feature = "rest", feature = "tls-rustls"))]
 mod tests {
     use super::*;
+    use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, Issuer, KeyPair};
+    use rustls::{ServerConfig, ServerConnection, StreamOwned, pki_types::PrivatePkcs8KeyDer};
+    use std::{io::Write, net::TcpListener, sync::Arc, time::Duration};
 
-    // two self-signed test CAs (EC P-256, no private key kept); public test data only
-    const BUNDLE: &str = "-----BEGIN CERTIFICATE-----\nMIIBjDCCATOgAwIBAgIUAwXAX0pRSDwZdYt1v/EWUj5aPjgwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYTAgFw0yNjEyMjAyMDIzMThaGA8y\nMTI2MTEyNjIwMjMxOFowGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYTBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABHO+wV3hgRS9SuMiyMHy2oBRhp+0SCP+dGqL\ntr1DhIu7ThK3wxw5gPSVFD+4PJmzYJkHN5wG7YuCtkwrgx1PLuGjUzBRMB0GA1Ud\nDgQWBBSUSo3X7dkMp4+t4j819BDa0s4qyDAfBgNVHSMEGDAWgBSUSo3X7dkMp4+t\n4j819BDa0s4qyDAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBxp\nnrIil1uDczwkdbTGdA+m5wAzzBXpHbLTAMz/2vNfAiAOwNWHVNKqDknMZ28MOe9e\n8ozgN5MUbiRklZu/SxOqsg==\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIBjDCCATOgAwIBAgIUFbY7DZSSyhk8NiyZASYsIKXe/fQwCgYIKoZIzj0EAwIw\nGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYjAgFw0yNjEyMjAyMDIzMThaGA8y\nMTI2MTEyNjIwMjMxOFowGzEZMBcGA1UEAwwQcnVzdGljLXRlc3QtY2EtYjBZMBMG\nByqGSM49AgEGCCqGSM49AwEHA0IABBfYSDQTlPJgwN/zptQtG1VVaDNrTyCpRJu4\nob72VGTb7vGkV0LPLVeBM2azcA/1QGZtSBF9S+nHwSWdT7RZP8qjUzBRMB0GA1Ud\nDgQWBBSdOrL9YTzQ9zqJ96etmNL9mnLf9jAfBgNVHSMEGDAWgBSdOrL9YTzQ9zqJ\n96etmNL9mnLf9jAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIGKi\nA4VeVqVbVbMv7xhEmIEGK3EDSD89KdZxMDAoaGSoAiBDB3c0ExbLdLS4Px0ORzMw\n2fvrxVyyqDajaeR4h+mZGA==\n-----END CERTIFICATE-----";
+    #[cfg(target_os = "linux")]
+    const CHILD: &str = "RUSTIC_TEST_TLS_ROOTS_CHILD";
 
-    fn file(name: &str, body: &str) -> String {
-        let p = std::env::temp_dir().join(format!("rustic-cacert-{}-{name}", std::process::id()));
-        std::fs::write(&p, body).unwrap();
-        p.to_string_lossy().into_owned()
+    fn ca(name: &str) -> (CertificateParams, KeyPair, Certificate) {
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (params, key, cert)
+    }
+
+    fn server(
+        params: CertificateParams,
+        issuer_key: &KeyPair,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<Vec<std::io::Result<()>>>) {
+        let issuer = Issuer::new(params, issuer_key);
+        let key = KeyPair::generate().unwrap();
+        let cert = CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let config = ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.der().clone()],
+            PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("https://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let config = Arc::new(config);
+        let thread = std::thread::spawn(move || {
+            (0..requests)
+                .map(|_| {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+                    let tcp = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(err)
+                                if err.kind() == std::io::ErrorKind::WouldBlock
+                                    && std::time::Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    };
+                    tcp.set_nonblocking(false)?;
+                    tcp.set_read_timeout(Some(Duration::from_secs(5)))?;
+                    tcp.set_write_timeout(Some(Duration::from_secs(5)))?;
+                    let mut tls =
+                        StreamOwned::new(ServerConnection::new(Arc::clone(&config)).unwrap(), tcp);
+                    let mut reader = std::io::BufReader::new(&mut tls);
+                    loop {
+                        let mut line = Vec::new();
+                        if std::io::BufRead::read_until(&mut reader, b'\n', &mut line)? == 0
+                            || line == b"\r\n"
+                        {
+                            break;
+                        }
+                    }
+                    tls.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                    )?;
+                    tls.conn.send_close_notify();
+                    tls.flush()
+                })
+                .collect()
+        });
+        (url, thread)
     }
 
     #[test]
-    fn cacert_reads_every_certificate_and_refuses_an_empty_file() {
-        let bundle = file("bundle.pem", BUNDLE);
-        assert_eq!(get_cacert(&bundle).unwrap().len(), 2);
-        let empty = file("empty.pem", "");
-        assert!(get_cacert(&empty).is_err(), "no certificate: no trusted root at all");
-        let opts = BTreeMap::from([("http-cacert".to_string(), bundle.clone())]);
-        assert!(reqwest_client(&opts).is_ok());
-        _ = std::fs::remove_file(bundle);
-        _ = std::fs::remove_file(empty);
+    fn exclusive_cacert_rejects_conflicting_options() {
+        for (option, value) in [("http-cacert", "other.pem"), ("http-insecure-tls", "true")] {
+            let err = reqwest_client(&BTreeMap::from([
+                ("http-cacert-only".into(), "ca.pem".into()),
+                (option.into(), value.into()),
+            ]))
+            .unwrap_err();
+            assert!(err.to_string().contains("cannot be combined"), "{err}");
+        }
+    }
+    #[test]
+    fn cacert_bundle_handshake_uses_second_root() {
+        let (_, _, first) = ca("unused CA");
+        let (second_params, second_key, second) = ca("configured CA");
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = temp.path().join("bundle.pem");
+        std::fs::write(&bundle, first.pem() + &second.pem()).unwrap();
+        let empty = temp.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        assert!(get_cacert(empty.to_str().unwrap()).is_err());
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let client = reqwest_client(&BTreeMap::from([
+                ("timeout".into(), "5s".into()),
+                ("http-cacert-only".into(), bundle.to_str().unwrap().into()),
+            ]))
+            .unwrap();
+            let (url, listener) = server(second_params, &second_key, 1);
+            let response = client.get(url).send().await;
+            let server = listener.join().unwrap();
+            let response =
+                response.unwrap_or_else(|err| panic!("TLS client: {err:?}; server: {server:?}"));
+            assert_eq!(response.bytes().await.unwrap().as_ref(), b"OK");
+            assert!(server[0].is_ok(), "{server:?}");
+        });
+    }
+
+    // On Linux the platform verifier supports SSL_CERT_FILE. Use a child process so the
+    // test changes neither the host trust store nor the environment of other tests.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cacert_only_excludes_platform_root() {
+        if std::env::var_os(CHILD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let additive = reqwest_client(&BTreeMap::from([
+                    ("timeout".into(), "5s".into()),
+                    (
+                        "http-cacert".into(),
+                        std::env::var("RUSTIC_TEST_EXTRA_CA").unwrap(),
+                    ),
+                ]))
+                .unwrap();
+                let exclusive = reqwest_client(&BTreeMap::from([
+                    ("timeout".into(), "5s".into()),
+                    (
+                        "http-cacert-only".into(),
+                        std::env::var("RUSTIC_TEST_EXTRA_CA").unwrap(),
+                    ),
+                ]))
+                .unwrap();
+                let endpoint = std::env::var("RUSTIC_TEST_TLS_URL").unwrap();
+                let response = additive.get(&endpoint).send().await.unwrap();
+                assert_eq!(response.bytes().await.unwrap().as_ref(), b"OK");
+                assert!(
+                    exclusive
+                        .get(&endpoint)
+                        .send()
+                        .await
+                        .unwrap_err()
+                        .is_connect()
+                );
+            });
+            return;
+        }
+        let (platform, key, cert) = ca("platform CA");
+        let (_, _, extra) = ca("exclusive CA");
+        let temp = tempfile::tempdir().unwrap();
+        let roots = temp.path().join("platform.pem");
+        let ca_file = temp.path().join("extra.pem");
+        std::fs::write(&roots, cert.pem()).unwrap();
+        std::fs::write(&ca_file, extra.pem()).unwrap();
+
+        // Both client requests must reach the same endpoint. The server reports whether
+        // each TLS handshake succeeded, so a connection refusal cannot satisfy the test.
+        let (endpoint, listener) = server(platform, &key, 2);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "reqwest::tests::cacert_only_excludes_platform_root",
+            ])
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", &roots)
+            .env_remove("SSL_CERT_DIR")
+            .env("RUSTIC_TEST_EXTRA_CA", &ca_file)
+            .env("RUSTIC_TEST_TLS_URL", endpoint)
+            .env("NO_PROXY", "127.0.0.1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let outcomes = listener.join().unwrap();
+        assert!(outcomes[0].is_ok(), "{:?}", outcomes[0]);
+        assert_eq!(
+            outcomes[1].as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
     }
 }

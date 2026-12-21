@@ -112,6 +112,10 @@ enabled explicitly for `https://` repository URLs to work:
 rustic_backend = { version = "*", default-features = false, features = ["rest", "tls-native"] }
 ```
 
+Use `http-cacert` to add a PEM CA bundle alongside the platform roots.
+Use `http-cacert-only` to trust exclusively the supplied PEM CA bundle.
+The exclusive option cannot be combined with `http-cacert` or `http-insecure-tls=true`.
+
 Note: `http-tls-client-cert` (PEM client identities) is a rustls-only `reqwest`
 API and therefore needs `tls-rustls`; the other TLS options (`http-cacert`,
 `http-insecure-tls`) work with both backends. Without any TLS feature they are
