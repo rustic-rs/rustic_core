@@ -71,7 +71,10 @@ pub struct RestoreOptions {
 
     /// What to do with files which already exist in the destination, like restic`s
     /// `--overwrite`. Default: `if-changed` (`always` with `--verify-existing`).
-    #[cfg_attr(feature = "clap", clap(long, value_name = "MODE"))]
+    #[cfg_attr(
+        feature = "clap",
+        clap(long, value_name = "MODE", conflicts_with = "verify_existing")
+    )]
     pub overwrite: Option<OverwriteMode>,
 
     /// Verify the content of the restored files after the restore, like restic`s `--verify`
@@ -82,6 +85,7 @@ pub struct RestoreOptions {
 /// What to do with files which already exist in the destination (restic `--overwrite`)
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[serde(rename_all = "kebab-case")]
 pub enum OverwriteMode {
     /// Read existing files and restore only what differs; metadata is always restored
     Always,
@@ -304,7 +308,28 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
             Ok(next_entry(walker))
         };
 
-    let mut process_node = |path: &PathBuf, node: &Node, exists: bool| -> RusticResult<_> {
+    let mut process_node = |path: &PathBuf,
+                            node: &Node,
+                            exists: bool,
+                            preserve: bool|
+     -> RusticResult<_> {
+        if preserve {
+            if node.is_dir() {
+                stats.dirs.skipped += 1;
+            } else {
+                stats.files.skipped += 1;
+            }
+            debug!("keeping existing destination entry: {}", path.display());
+            _ = restore_infos.skipped.insert(path.clone());
+            return Ok(());
+        }
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| restore_infos.skipped.contains(ancestor))
+        {
+            return Ok(());
+        }
         match node.node_type {
             NodeType::Dir => {
                 if exists {
@@ -335,12 +360,6 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         }
                         std::collections::btree_map::Entry::Occupied(_) => return Ok(()), // this is a hardlink to an existing candidate, will be processed later while setting metadata
                     }
-                }
-                if exists && keep_existing(dest, path, node, opts.overwrite_mode()) {
-                    stats.files.skipped += 1;
-                    debug!("keeping existing file: {}", path.display());
-                    _ = restore_infos.skipped.insert(path.clone());
-                    return Ok(());
                 }
                 // collect blobs needed for restoring
                 let verify_existing = opts.overwrite_mode() == OverwriteMode::Always;
@@ -405,8 +424,14 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         next_dst = process_existing(&mut walker, destination)?;
                     }
                     Ordering::Equal => {
-                        // process existing node
-                        if (node.is_dir() && !destination.file_type().is_dir())
+                        let preserve = !(node.is_dir() && destination.file_type().is_dir())
+                            && keep_existing(dest, path, node, opts.overwrite_mode());
+                        if preserve {
+                            if destination.file_type().is_dir() {
+                                walker.skip_current_dir();
+                            }
+                            next_dst = next_entry(&mut walker);
+                        } else if (node.is_dir() && !destination.file_type().is_dir())
                             || (node.is_file() && !destination.file_type().is_file())
                             || node.is_special()
                         {
@@ -415,17 +440,17 @@ pub(crate) fn collect_and_prepare<S: IndexedFull>(
                         } else {
                             next_dst = next_entry(&mut walker);
                         }
-                        process_node(path, node, true)?;
+                        process_node(path, node, true, preserve)?;
                         next_node = node_streamer.next().transpose()?;
                     }
                     Ordering::Greater => {
-                        process_node(path, node, false)?;
+                        process_node(path, node, false, false)?;
                         next_node = node_streamer.next().transpose()?;
                     }
                 }
             }
             (None, Some((path, node))) => {
-                process_node(path, node, false)?;
+                process_node(path, node, false, false)?;
                 next_node = node_streamer.next().transpose()?;
             }
         }
@@ -461,7 +486,7 @@ fn restore_metadata(
 ) -> RusticResult<()> {
     let mut dir_stack = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
-        if skipped.contains(&path) {
+        if path.ancestors().any(|entry| skipped.contains(entry)) {
             continue;
         }
         // Create hardlink directly, if this is one.
@@ -549,14 +574,36 @@ pub(crate) fn verify_restore<S: IndexedFull>(
     let mut verified = 0;
     let mut errors = Vec::new();
     while let Some((path, node)) = node_streamer.next().transpose()? {
-        if !node.is_file() || skipped.contains(&path) {
+        if !node.is_file() || path.ancestors().any(|entry| skipped.contains(entry)) {
             continue;
         }
         let full = dest.path(&path).map_err(|err| {
             RusticError::with_source(ErrorKind::InputOutput, "Invalid path `{path}`.", err)
                 .attach_context("path", path.display().to_string())
         })?;
-        let ok = match std::fs::File::open(&full) {
+        let ok = match std::fs::symlink_metadata(&full).and_then(|metadata| {
+            if !metadata.is_file() {
+                return Err(std::io::Error::other("expected a regular file"));
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt as _;
+                const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+                options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+            }
+            let file = options.open(&full)?;
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("expected an open regular file"));
+            }
+            Ok(file)
+        }) {
             Err(err) => {
                 errors.push(format!("{}: {err}", path.display()));
                 continue;
@@ -564,18 +611,24 @@ pub(crate) fn verify_restore<S: IndexedFull>(
             Ok(mut file) => {
                 let size_ok = file.metadata().is_ok_and(|m| m.len() == node.meta.size);
                 size_ok
-                    && node.content.iter().flatten().all(|id| {
-                        repo.get_index_entry(id).is_ok_and(|ie| {
-                            id.blob_matches_reader(ie.location.data_length().into(), &mut file)
-                        })
-                    })
+                    && node.content.iter().flatten().try_fold(0_u64, |total, id| {
+                        let entry = repo.get_index_entry(id).ok()?;
+                        let length = entry.location.data_length();
+                        if !id.blob_matches_reader(length.into(), &mut file) {
+                            return None;
+                        }
+                        total.checked_add(u64::from(length))
+                    }) == Some(node.meta.size)
             }
         };
         if ok {
             verified += 1;
             p.inc(1);
         } else {
-            errors.push(format!("{}: content differs from the snapshot", path.display()));
+            errors.push(format!(
+                "{}: content differs from the snapshot",
+                path.display()
+            ));
         }
     }
     p.finish();
