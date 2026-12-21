@@ -376,9 +376,11 @@ impl LocalSource {
                         present.clear();
                         present.extend(exclude_tags.iter().map(|tag| tag.is_present_in(parent)));
                     }
-                    if exclude_tags.iter().zip(present).any(|(tag, present)| {
+                    let excluded = exclude_tags.iter().zip(present).any(|(tag, present)| {
                         *present && entry.file_name() != tag.filename.as_os_str()
-                    }) {
+                    });
+                    drop(cache);
+                    if excluded {
                         return false;
                     }
                 }
@@ -765,7 +767,7 @@ mod exclude_tag_tests {
         let src = source(dir.path(), &opts);
         assert!(names(&src, dir.path()).contains(&"sub/data".to_string()));
         std::fs::write(d.join("target"), b"").unwrap();
-        assert!(names(&src, dir.path()).is_empty());
+        assert_eq!(names(&src, dir.path()), Vec::<String>::new());
     }
 
     #[test]
