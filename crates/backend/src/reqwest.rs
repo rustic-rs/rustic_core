@@ -110,7 +110,7 @@ fn tls_client_cert_needs_rustls(option: &str) -> Box<RusticError> {
     .attach_context("option", option)
 }
 
-pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+fn validate_ca_options(options: &BTreeMap<String, String>) -> RusticResult<()> {
     if options.contains_key("http-cacert-only")
         && (options.contains_key("http-cacert")
             || options
@@ -122,6 +122,25 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
             "http-cacert-only cannot be combined with http-cacert or http-insecure-tls=true.",
         ));
     }
+    Ok(())
+}
+
+#[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
+fn apply_ca_bundle(
+    builder: ClientBuilder,
+    option: &str,
+    value: &str,
+) -> RusticResult<ClientBuilder> {
+    let certs = get_cacert(value)?;
+    Ok(if option == "http-cacert-only" {
+        builder.tls_certs_only(certs)
+    } else {
+        builder.tls_certs_merge(certs)
+    })
+}
+
+pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    validate_ca_options(options)?;
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
@@ -183,12 +202,7 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
         } else if matches!(option.as_str(), "http-cacert" | "http-cacert-only") {
             #[cfg(any(feature = "tls-rustls", feature = "tls-native"))]
             {
-                let certs = get_cacert(value)?;
-                client_builder = if option == "http-cacert-only" {
-                    client_builder.tls_certs_only(certs)
-                } else {
-                    client_builder.tls_certs_merge(certs)
-                };
+                client_builder = apply_ca_bundle(client_builder, option, value)?;
             }
             #[cfg(not(any(feature = "tls-rustls", feature = "tls-native")))]
             {
