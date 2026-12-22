@@ -8,6 +8,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, BinaryHeap},
     ffi::OsStr,
     mem,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Component, Path, PathBuf, Prefix},
     str::{self, Utf8Error},
     thread::JoinHandle,
@@ -677,10 +678,26 @@ impl TreeStreamerOnce {
             let out_tx = out_tx.clone();
             loaders.push(std::thread::spawn(move || {
                 for (path, id, count) in in_rx {
-                    if out_tx
-                        .send(Tree::from_backend(&be, &index, id).map(|tree| (path, tree, count)))
-                        .is_err()
-                    {
+                    // A loader that panicked would never answer, and the streamer, which
+                    // holds the sending half of `in_rx`, would wait for it forever: the
+                    // panic is sent as the tree's error instead.
+                    let tree =
+                        catch_unwind(AssertUnwindSafe(|| Tree::from_backend(&be, &index, id)))
+                            .unwrap_or_else(|panic| {
+                                let message = panic
+                                    .downcast_ref::<&str>()
+                                    .map(ToString::to_string)
+                                    .or_else(|| panic.downcast_ref::<String>().cloned())
+                                    .unwrap_or_default();
+                                Err(RusticError::new(
+                                    ErrorKind::Internal,
+                                    "Loading tree `{tree_id}` panicked: {message}",
+                                )
+                                .attach_context("tree_id", id.to_string())
+                                .attach_context("message", message)
+                                .ask_report())
+                            });
+                    if out_tx.send(tree.map(|tree| (path, tree, count))).is_err() {
                         break;
                     }
                 }
@@ -1034,5 +1051,45 @@ mod tests {
         let streamer = TreeStreamerOnce::new(&be, &index, ids, Progress::hidden()).unwrap();
         drop(streamer);
         assert_eq!(live.load(Ordering::SeqCst), 1);
+    }
+
+    /// An index whose every lookup panics, as a loader's read of a damaged pack did.
+    #[derive(Debug, Clone)]
+    struct PanickingIndex;
+
+    impl ReadIndex for PanickingIndex {
+        fn get_id(&self, _tpe: BlobType, _id: &BlobId) -> Option<IndexEntry> {
+            panic!("a loader's read panics");
+        }
+
+        fn total_size(&self, _tpe: BlobType) -> u64 {
+            0
+        }
+
+        fn has(&self, _tpe: BlobType, _id: &BlobId) -> bool {
+            false
+        }
+    }
+
+    impl ReadGlobalIndex for PanickingIndex {}
+
+    #[test]
+    fn a_loader_that_panics_ends_in_an_error() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::spawn(move || {
+            let be = DecryptBackend::new(Arc::new(MockBackend::new()), Key::new());
+            let ids = vec![TreeId::from(Id::random())];
+            let mut streamer =
+                TreeStreamerOnce::new(&be, &PanickingIndex, ids, Progress::hidden()).unwrap();
+            let first = streamer.next().map(|item| item.map(|_| ()));
+            _ = tx.send(first.map(|item| item.map_err(|err| err.to_string())));
+            // its loaders end once it is dropped
+            drop(streamer);
+        });
+        let first = rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("the streamer answers within 30 s");
+        let err = first.expect("an item").expect_err("an error");
+        assert!(err.contains("panicked"), "{err}");
     }
 }
