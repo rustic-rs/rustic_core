@@ -193,6 +193,30 @@ impl LocalBackend {
     }
 }
 
+impl LocalBackend {
+    /// The config file's metadata, or `None` where there is no config file.
+    ///
+    /// # Errors
+    ///
+    /// * If the metadata could not be queried for any other reason than that
+    ///   the file is not there, such as a folder the process may not search or
+    ///   a volume that fails the request: that says nothing about whether
+    ///   there is a config, as restic's `Stat` reads it.
+    fn config_metadata(&self) -> RusticResult<Option<Metadata>> {
+        let path = self.path.join("config");
+        match fs::metadata(&path) {
+            Ok(metadata) => Ok(Some(metadata)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(RusticError::with_source(
+                ErrorKind::Backend,
+                "Failed to query the metadata of the config file `{path}`.",
+                err,
+            )
+            .attach_context("path", path.display().to_string())),
+        }
+    }
+}
+
 impl ReadBackend for LocalBackend {
     /// Returns the location of the backend.
     ///
@@ -215,7 +239,7 @@ impl ReadBackend for LocalBackend {
     fn list(&self, tpe: FileType) -> RusticResult<Vec<Id>> {
         trace!("listing tpe: {tpe:?}");
         if tpe == FileType::Config {
-            return Ok(if self.path.join("config").exists() {
+            return Ok(if self.config_metadata()?.is_some() {
                 vec![Id::default()]
             } else {
                 Vec::new()
@@ -275,12 +299,14 @@ impl ReadBackend for LocalBackend {
         let path = self.path.join(tpe.dirname());
 
         if tpe == FileType::Config {
-            if path.exists() {
-                return Ok(vec![(Id::default(), {
-                    length(path.metadata(), "config", tpe).unwrap_or_default()
-                })]);
-            }
-            return Ok(Vec::new());
+            return Ok(self
+                .config_metadata()?
+                .map(|metadata| {
+                    let length = length(Ok::<_, std::io::Error>(metadata), "config", tpe);
+                    (Id::default(), length.unwrap_or_default())
+                })
+                .into_iter()
+                .collect());
         }
 
         let walker = WalkDir::new(path).into_iter().filter_map(|r| {
@@ -671,5 +697,84 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    /// A fresh repository folder under the temporary folder, canonical, so it reads as the
+    /// operating system names it (`/private/var/…` on macOS).
+    fn fresh_repo(name: &str) -> std::path::PathBuf {
+        let repo = env::temp_dir().join(format!(
+            "rustic-local-backend-{name}-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&repo).unwrap();
+        fs::canonicalize(repo).unwrap()
+    }
+
+    // A config the backend cannot stat is not a missing one.
+    #[test]
+    fn a_config_that_cannot_be_stated_fails_the_config_listing() {
+        use rustic_core::ReadBackend;
+        use std::os::unix::fs::PermissionsExt;
+        let repo = fresh_repo("unstatable-config");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        backend
+            .write_bytes(
+                FileType::Config,
+                &Id::default(),
+                false,
+                Bytes::from_static(b"config").into(),
+            )
+            .unwrap();
+        // readable but not searchable: `stat` on `config` fails with EACCES
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o600)).unwrap();
+        let stat = fs::metadata(repo.join("config"))
+            .map(|_| ())
+            .map_err(|err| err.kind());
+        let listed = backend.list(FileType::Config);
+        let sized = backend.list_with_size(FileType::Config);
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert_eq!(stat, Err(std::io::ErrorKind::PermissionDenied));
+        assert!(listed.is_err(), "got {listed:?}");
+        assert!(sized.is_err(), "got {sized:?}");
+    }
+
+    // Opening such a repository says why, rather than that there is none.
+    #[test]
+    fn opening_a_repository_whose_config_cannot_be_stated_names_no_missing_config() {
+        use rustic_core::{Credentials, Repository, RepositoryBackends, RepositoryOptions};
+        use std::{os::unix::fs::PermissionsExt, sync::Arc};
+        let repo = fresh_repo("unstatable-open");
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        backend
+            .write_bytes(
+                FileType::Config,
+                &Id::default(),
+                false,
+                Bytes::from_static(b"config").into(),
+            )
+            .unwrap();
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o600)).unwrap();
+        let backends = RepositoryBackends::new(Arc::new(backend), None);
+        let opened = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)
+            .unwrap()
+            .open(&Credentials::password("password"))
+            .map(|_| ());
+        fs::set_permissions(&repo, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&repo).unwrap();
+
+        let err = opened.expect_err("nothing opens a repository whose config cannot be read");
+        let message = err.to_string();
+        assert!(
+            !message.contains("No repository config file found"),
+            "{message}"
+        );
     }
 }
