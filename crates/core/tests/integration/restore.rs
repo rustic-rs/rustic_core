@@ -213,3 +213,61 @@ fn test_sparse_restore_writes_zeros_over_an_existing_file(
     }
     Ok(())
 }
+
+/// A file node of size 0 that has content, as an archiver that read more than it stated wrote
+/// one, is restored with its content over an empty file at its path, with and without
+/// `verify_existing`, and also where the empty file has the node's modification time: neither
+/// the empty-file shortcut nor the size and time comparison may keep it.
+#[rstest]
+fn test_restore_writes_the_content_of_a_size_0_node_over_an_empty_file(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use rustic_core::repofile::Node;
+    let repo = backup_hello(set_up_repo?)?;
+    let node = repo.node_from_snapshot_path("latest:test", |_| true)?;
+    let sized_0 = || -> Result<Vec<_>> {
+        Ok(repo
+            .ls(&node, &LsOptions::default())?
+            .map(|item| {
+                item.map(|(path, mut node): (PathBuf, Node)| {
+                    if node.is_file() {
+                        node.meta.size = 0;
+                    }
+                    (path, node)
+                })
+            })
+            .collect())
+    };
+    let mtime = repo
+        .node_from_snapshot_path("latest:test/a.txt", |_| true)?
+        .meta
+        .mtime
+        .expect("the file has a modification time");
+
+    let mut kept_empty = Vec::new();
+    for (verify_existing, same_mtime) in [(false, false), (true, false), (false, true)] {
+        let target = tempdir()?;
+        let file = target.path().join("a.txt");
+        fs::write(&file, b"")?;
+        if same_mtime {
+            fs::File::options()
+                .write(true)
+                .open(&file)?
+                .set_modified(std::time::SystemTime::try_from(mtime)?)?;
+        }
+        let dest = LocalDestination::new(target.path().to_str().unwrap(), true, false)?;
+        let opts = RestoreOptions::default().verify_existing(verify_existing);
+        let plan = repo.prepare_restore(&opts, sized_0()?.into_iter(), &dest, false)?;
+        repo.restore(plan, &opts, sized_0()?.into_iter(), &dest)?;
+        if fs::read(&file)? != b"hello" {
+            kept_empty.push(format!(
+                "verify_existing {verify_existing}, same mtime {same_mtime}"
+            ));
+        }
+    }
+    assert!(
+        kept_empty.is_empty(),
+        "the empty file was kept with {kept_empty:?}"
+    );
+    Ok(())
+}

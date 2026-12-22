@@ -177,7 +177,11 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> FileArchiver<'a, BE, I> {
         let filesize = chunks.iter().map(|x| x.1).sum();
         let content = chunks.into_iter().map(|x| x.0).collect();
 
+        // The size is what was read, not what the source said before: a file that grew or
+        // shrank between its stat and its read, and a stdin or command source, which states
+        // no size, would otherwise store a size its content does not have.
         let mut node = node;
+        node.meta.size = filesize;
         node.content = Some(content);
         Ok((node, filesize))
     }

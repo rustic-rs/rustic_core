@@ -349,3 +349,80 @@ fn test_backup_unreadable_file_sets_error_count(set_up_repo: Result<RepoOpen>) -
 
     Ok(())
 }
+
+/// A file's size is what the backup read: a command's output, which states no size before it
+/// is read, is stored with the size of its content, not 0.
+#[test]
+fn test_backup_of_a_command_stores_the_size_it_read() -> Result<()> {
+    let repo = set_up_repo()?.to_indexed_ids()?;
+    let opts = BackupOptions::default()
+        .stdin_command("printf hello".parse::<CommandInput>()?)
+        .stdin_filename("hello.txt");
+    let snapshot = repo.backup(&opts, &PathList::from_string("-")?, SnapshotFile::default())?;
+
+    let repo = repo.to_indexed()?;
+    let node = repo.node_from_path(snapshot.tree, Path::new("hello.txt"))?;
+    assert_eq!(
+        node.content.as_ref().map(Vec::len),
+        Some(1),
+        "the file's content"
+    );
+    assert_eq!(node.meta.size, 5, "the file's size");
+    Ok(())
+}
+
+/// A file a writer empties and fills while backups run is stored with the size of the content
+/// each backup read, never 0 beside content as when the size came from the stat before the
+/// read. The race is timing-bound, so this runs by hand: without the size taken from the read
+/// it found 98 of 200 snapshots whose size was not their content's.
+#[test]
+#[ignore = "a probe of a race; run by hand"]
+fn test_backup_stores_the_size_read_of_a_file_that_changes_while_read() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let repo = set_up_repo()?.to_indexed_ids()?;
+    let source = tempfile::tempdir()?;
+    let file = source.path().join("growing.txt");
+    std::fs::write(&file, b"")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a plain writer thread beside the backups"
+    )]
+    let writer = {
+        let (stop, file) = (stop.clone(), file.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::fs::write(&file, b"").unwrap();
+                std::fs::write(&file, b"grown").unwrap();
+            }
+        })
+    };
+    let paths = PathList::from_iter(Some(source.path().to_path_buf()));
+    let mut snapshots = Vec::new();
+    for _ in 0..200 {
+        snapshots.push(repo.backup(&BackupOptions::default(), &paths, SnapshotFile::default())?);
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().unwrap();
+
+    let repo = repo.to_indexed()?;
+    let mut wrong = 0;
+    for snapshot in &snapshots {
+        let node = repo.node_from_path(snapshot.tree, &file)?;
+        let read: u64 = node
+            .content
+            .iter()
+            .flatten()
+            .map(|id| u64::from(repo.get_index_entry(id).unwrap().data_length()))
+            .sum();
+        if node.meta.size != read {
+            wrong += 1;
+        }
+    }
+    assert_eq!(wrong, 0, "snapshots whose size is not the content's");
+    Ok(())
+}
