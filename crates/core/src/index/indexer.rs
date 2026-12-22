@@ -8,7 +8,7 @@ use log::warn;
 
 use crate::{
     backend::decrypt::DecryptWriteBackend,
-    blob::{BlobId, BlobType},
+    blob::{BlobId, BlobType, BlobTypeMap},
     error::RusticResult,
     repofile::indexfile::{IndexFile, IndexPack},
 };
@@ -38,9 +38,9 @@ where
     count: usize,
     /// The time the indexer was created.
     created: SystemTime,
-    /// The set of indexed blobs, by type and id: a data and a tree blob with
+    /// The ids of the indexed blobs of each type: a data and a tree blob with
     /// one id are two blobs.
-    indexed: Option<BTreeSet<(BlobType, BlobId)>>,
+    indexed: Option<BlobTypeMap<BTreeSet<BlobId>>>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -59,7 +59,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             file: IndexFile::default(),
             count: 0,
             created: SystemTime::now(),
-            indexed: Some(BTreeSet::new()),
+            indexed: Some(BlobTypeMap::default()),
         }
     }
 
@@ -133,7 +133,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
 
         if let Some(indexed) = &mut self.indexed {
             for blob in &pack.blobs {
-                _ = indexed.insert((blob.tpe, blob.id));
+                _ = indexed[blob.tpe].insert(blob.id);
             }
         }
 
@@ -160,6 +160,6 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
     pub fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.indexed
             .as_ref()
-            .is_some_and(|indexed| indexed.contains(&(tpe, *id)))
+            .is_some_and(|indexed| indexed[tpe].contains(id))
     }
 }

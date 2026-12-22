@@ -535,9 +535,9 @@ enum RepackReason {
     SizeMismatch,
 }
 
-/// The used blobs, by type and id, each with the number of index entries
+/// The used blobs of each type by id, each with the number of index entries
 /// still to visit: a data and a tree blob with one id are two blobs.
-type UsedBlobs = BTreeMap<(BlobType, BlobId), u8>;
+type UsedBlobs = BlobTypeMap<BTreeMap<BlobId, u8>>;
 
 /// A plan what should be repacked or removed by a `prune` run
 #[derive(Debug)]
@@ -713,7 +713,7 @@ impl PrunePlan {
     /// This function counts the number of times a blob is used in the index files.
     fn count_used_blobs(&mut self) {
         for blob in self.index_packs.iter().flat_map(|pack| &pack.blobs) {
-            if let Some(count) = self.used_ids.get_mut(&(blob.tpe, blob.id)) {
+            if let Some(count) = self.used_ids[blob.tpe].get_mut(&blob.id) {
                 // note that duplicates are only counted up to 255. If there are more
                 // duplicates, the number is set to 255. This may imply that later on
                 // not the "best" pack is chosen to have that blob marked as used.
@@ -728,7 +728,7 @@ impl PrunePlan {
     ///
     /// * If a blob is missing
     fn check(&self) -> RusticResult<()> {
-        for ((_, id), count) in &self.used_ids {
+        for (id, count) in self.used_ids.values().flatten() {
             if *count == 0 {
                 return Err(RusticError::new(
                     ErrorKind::Internal,
@@ -992,7 +992,7 @@ impl PrunePlan {
             match pack.to_do {
                 PackToDo::Keep | PackToDo::Recover => {
                     for blob in &pack.blobs {
-                        _ = self.used_ids.remove(&(blob.tpe, blob.id));
+                        _ = self.used_ids[blob.tpe].remove(&blob.id);
                     }
                     check_size()?;
                 }
@@ -1192,7 +1192,7 @@ pub(crate) fn prune_repository<S: Open>(
                     indexer.add(pack)?;
                 }
                 pack.blobs
-                    .retain(|blob| used_ids.remove(&(blob.tpe, blob.id)).is_some()); // don't save duplicate blobs
+                    .retain(|blob| used_ids[blob.tpe].remove(&blob.id).is_some()); // don't save duplicate blobs
                 // sort blobs to later allow coalescing
                 pack.blobs.sort_unstable();
                 repack_packs.push(pack);
@@ -1395,7 +1395,7 @@ impl PackInfo {
         // If we found a needed blob, we stop and process the information that the pack is actually needed.
         let first_needed = pack.blobs.iter().position(|blob| {
             let length = blob.location.length;
-            match used_ids.get_mut(&(blob.tpe, blob.id)) {
+            match used_ids[blob.tpe].get_mut(&blob.id) {
                 None | Some(0) => {
                     pi.unused_size += length;
                     pi.unused_blobs += 1;
@@ -1421,7 +1421,7 @@ impl PackInfo {
             // The pack is actually needed.
             // We reprocess the blobs up to the first needed one and mark all blobs which are generally needed as used.
             for blob in &pack.blobs[..first_needed] {
-                match used_ids.get_mut(&(blob.tpe, blob.id)) {
+                match used_ids[blob.tpe].get_mut(&blob.id) {
                     None | Some(0) => {} // already correctly marked
                     Some(count) => {
                         // remark blob as used
@@ -1435,7 +1435,7 @@ impl PackInfo {
             }
             // Then we process the remaining blobs and mark all blobs which are generally needed as used in this blob
             for blob in &pack.blobs[first_needed + 1..] {
-                match used_ids.get_mut(&(blob.tpe, blob.id)) {
+                match used_ids[blob.tpe].get_mut(&blob.id) {
                     None | Some(0) => {
                         pi.unused_size += blob.location.length;
                         pi.unused_blobs += 1;
@@ -1487,10 +1487,8 @@ fn find_used_blobs<S>(
         .try_collect()?;
     p.finish();
 
-    let mut ids: BTreeMap<_, _> = snap_trees
-        .iter()
-        .map(|id| ((BlobType::Tree, BlobId::from(**id)), 0))
-        .collect();
+    let mut ids = UsedBlobs::default();
+    ids[BlobType::Tree].extend(snap_trees.iter().map(|id| (BlobId::from(**id), 0)));
     let p = repo.progress_counter("finding used blobs...");
 
     let mut tree_streamer = TreeStreamerOnce::new(be, index, snap_trees, p)?;
@@ -1506,16 +1504,16 @@ fn collect_used_node_blobs(nodes: impl IntoIterator<Item = Node>, ids: &mut Used
     for node in nodes {
         match node.node_type {
             NodeType::File => {
-                ids.extend(
+                ids[BlobType::Data].extend(
                     node.content
                         .iter()
                         .flatten()
-                        .map(|id| ((BlobType::Data, BlobId::from(**id)), 0)),
+                        .map(|id| (BlobId::from(**id), 0)),
                 );
             }
             NodeType::Dir => {
                 if let Some(subtree) = node.subtree {
-                    _ = ids.insert((BlobType::Tree, BlobId::from(*subtree)), 0);
+                    _ = ids[BlobType::Tree].insert(BlobId::from(*subtree), 0);
                 }
             }
             _ => {} // nothing to do
@@ -1558,7 +1556,7 @@ mod tests {
             .map(|pack| (pack.id, pack.pack_size()))
             .collect();
         let mut plan = PrunePlan::new(
-            BTreeMap::from([((BlobType::Data, id), 0), ((BlobType::Tree, id), 0)]),
+            BlobTypeMap::from_fn(|_| BTreeMap::from([(id, 0)])),
             existing_packs,
             vec![(IndexId::from(Id::random()), index)],
             PruneOptions::default(),
@@ -1583,7 +1581,7 @@ mod tests {
 
     #[test]
     fn test_collect_used_node_blobs_dir_without_subtree_does_not_panic() {
-        let mut ids = BTreeMap::new();
+        let mut ids = UsedBlobs::default();
         let node = Node {
             name: "corrupted_dir".to_string(),
             node_type: NodeType::Dir,
@@ -1592,12 +1590,12 @@ mod tests {
         };
 
         collect_used_node_blobs([node], &mut ids);
-        assert!(ids.is_empty());
+        assert!(ids.values().all(BTreeMap::is_empty));
     }
 
     #[test]
     fn test_collect_used_node_blobs_dir_with_subtree() {
-        let mut ids = BTreeMap::new();
+        let mut ids = UsedBlobs::default();
         let tree_id = TreeId::default();
         let node = Node {
             name: "valid_dir".to_string(),
@@ -1607,6 +1605,6 @@ mod tests {
         };
 
         collect_used_node_blobs([node], &mut ids);
-        assert!(ids.contains_key(&(BlobType::Tree, BlobId::from(*tree_id))));
+        assert!(ids[BlobType::Tree].contains_key(&BlobId::from(*tree_id)));
     }
 }
