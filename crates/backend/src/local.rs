@@ -193,6 +193,53 @@ impl LocalBackend {
     }
 }
 
+impl LocalBackend {
+    /// Sync the folder `path`, so a file renamed into it survives a power loss, as
+    /// restic's `fsyncDir` does.
+    ///
+    /// A file system that cannot sync a folder answers `ENOTSUP`, `ENOENT`, `EINVAL`
+    /// or, on macOS's exFAT, `ENOTTY`; those are no error. Windows cannot open a folder
+    /// as a file, so there this does nothing.
+    ///
+    /// # Errors
+    ///
+    /// * If the folder cannot be opened or synced for any other reason.
+    fn sync_folder(path: &Path) -> RusticResult<()> {
+        #[cfg(unix)]
+        {
+            // errno values every Unix shares, and `ENOTSUP`, which differs
+            const ENOENT: i32 = 2;
+            const EINVAL: i32 = 22;
+            const ENOTTY: i32 = 25;
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            const ENOTSUP: i32 = 95;
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            const ENOTSUP: i32 = 45;
+
+            let synced = File::open(path).and_then(|folder| folder.sync_all());
+            match synced {
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(ENOTSUP | ENOENT | EINVAL | ENOTTY)) =>
+                {
+                    Ok(())
+                }
+                Err(err) => Err(RusticError::with_source(
+                    ErrorKind::InputOutput,
+                    "Failed to sync the folder `{path}`. Please check the folder and try again.",
+                    err,
+                )
+                .attach_context("path", path.display().to_string())),
+                Ok(()) => Ok(()),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            _ = path;
+            Ok(())
+        }
+    }
+}
+
 impl ReadBackend for LocalBackend {
     /// Returns the location of the backend.
     ///
@@ -566,6 +613,8 @@ impl WriteBackend for LocalBackend {
             .attach_context("path", filename.display().to_string())
             .ask_report()
         })?;
+        // the rename is durable only once the folder holding the file is synced
+        Self::sync_folder(&parent)?;
 
         // Replacing the config bypasses `remove`, so invoke its hook explicitly.
         if replaces_existing_config
@@ -671,5 +720,135 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    /// A fresh repository folder under the temporary folder, canonical, so it reads as the
+    /// operating system names it (`/private/var/…` on macOS).
+    fn fresh_repo(name: &str) -> std::path::PathBuf {
+        let repo = env::temp_dir().join(format!(
+            "rustic-local-backend-{name}-{}-{}",
+            process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&repo).unwrap();
+        fs::canonicalize(repo).unwrap()
+    }
+
+    /// The interposer `the_folder_is_synced_after_a_write` runs the write under: it
+    /// appends the path of each `fcntl(F_FULLFSYNC)` and `fsync` to `$RUSTIC_SYNC_LOG`.
+    #[cfg(target_os = "macos")]
+    const SYNC_TRACER: &str = r#"
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/param.h>
+#include <unistd.h>
+static void record(int fd, const char *how) {
+    const char *log = getenv("RUSTIC_SYNC_LOG");
+    if (!log) return;
+    char path[MAXPATHLEN];
+    if (fcntl(fd, F_GETPATH, path) == -1) strcpy(path, "?");
+    FILE *f = fopen(log, "a");
+    if (f) { fprintf(f, "%s %s\n", how, path); fclose(f); }
+}
+static int traced_fcntl(int fd, int cmd, ...) {
+    va_list ap; va_start(ap, cmd); void *arg = va_arg(ap, void *); va_end(ap);
+    if (cmd == F_FULLFSYNC) record(fd, "F_FULLFSYNC");
+    return fcntl(fd, cmd, arg);
+}
+static int traced_fsync(int fd) { record(fd, "fsync"); return fsync(fd); }
+__attribute__((used)) static struct { const void *new; const void *old; } interposers[]
+    __attribute__((section("__DATA,__interpose"))) = {
+    { (const void *)traced_fcntl, (const void *)fcntl },
+    { (const void *)traced_fsync, (const void *)fsync },
+};
+"#;
+
+    /// Writes one snapshot file into `$RUSTIC_SYNC_REPO`; run by
+    /// `the_folder_is_synced_after_a_write` under the tracer, never alone.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "run by the_folder_is_synced_after_a_write"]
+    fn traced_write() {
+        let repo = env::var("RUSTIC_SYNC_REPO").unwrap();
+        let backend = LocalBackend::new(&repo, []).unwrap();
+        backend
+            .write_bytes(
+                FileType::Snapshot,
+                &Id::default(),
+                false,
+                Bytes::from_static(b"snapshot").into(),
+            )
+            .unwrap();
+    }
+
+    // A power loss cannot be staged, so the test traces the syncs a write makes: after
+    // the rename, the folder holding the file is synced, as restic's `fsyncDir` does.
+    // The tracer interposes through `DYLD_INSERT_LIBRARIES`, so the test runs on macOS
+    // only, and needs `cc`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_folder_is_synced_after_a_write() {
+        let repo = fresh_repo("folder-sync");
+        LocalBackend::new(repo.to_string_lossy(), [])
+            .unwrap()
+            .create()
+            .unwrap();
+        let source = repo.join("tracer.c");
+        let tracer = repo.join("tracer.dylib");
+        let log = repo.join("syncs.log");
+        fs::write(&source, SYNC_TRACER).unwrap();
+        let compiled = process::Command::new("cc")
+            .args(["-dynamiclib", "-o"])
+            .arg(&tracer)
+            .arg(&source)
+            .status()
+            .unwrap();
+        assert!(compiled.success());
+        let ran = process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "local::tests::traced_write",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("DYLD_INSERT_LIBRARIES", &tracer)
+            .env("RUSTIC_SYNC_LOG", &log)
+            .env("RUSTIC_SYNC_REPO", &repo)
+            .output()
+            .unwrap();
+        let syncs = fs::read_to_string(&log).unwrap_or_default();
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert!(ran.status.success(), "{ran:?}");
+        let folder = repo.join("snapshots");
+        let file_prefix = folder.join(format!("{}-tmp-", &*Id::default().to_hex()));
+        assert!(
+            syncs
+                .lines()
+                .any(|line| line.contains(&*file_prefix.to_string_lossy())),
+            "the tracer saw no sync of the written file, so it traced nothing: {syncs:?}"
+        );
+        assert!(
+            syncs
+                .lines()
+                .any(|line| line.ends_with(&*folder.to_string_lossy())),
+            "no sync of {} after the rename; syncs seen: {syncs:?}",
+            folder.display()
+        );
+    }
+
+    // A folder that is gone answers `ENOENT`, which a file system that cannot sync a
+    // folder may answer too, so it is no error.
+    #[test]
+    fn syncing_a_missing_folder_is_no_error() {
+        let repo = fresh_repo("sync-missing");
+        fs::remove_dir(&repo).unwrap();
+        LocalBackend::sync_folder(&repo).unwrap();
     }
 }
