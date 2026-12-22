@@ -262,7 +262,6 @@ pub(crate) fn check_repository<S: Open>(
         let p = repo.progress_spinner("cleaning up packs from cache...");
         let ids: Vec<_> = index_collector
             .tree_packs()
-            .iter()
             .map(|(id, size)| (**id, *size))
             .collect();
         if let Err(err) = cache.remove_not_in_list(FileType::Pack, &ids) {
@@ -282,16 +281,16 @@ pub(crate) fn check_repository<S: Open>(
 
     let index_be = GlobalIndex::new_from_index(index_collector.into_index());
 
-    let packs = check_trees(repo, be, &index_be, trees, &collector)
+    let mut referenced_packs = check_trees(repo, be, &index_be, trees, &collector)
         .map_err(|err| collector.add_error(CheckError::ErrorCheckingTrees { source: err }))
         .unwrap_or_default();
 
     if opts.read_data {
         let packs = index_be
             .into_index()
-            .into_iter()
+            .into_all_packs()
             .filter(|p| !missing_packs.contains_key(&p.id))
-            .filter(|p| packs.contains(&p.id));
+            .filter(|p| referenced_packs.remove(&p.id));
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
         let packs = opts.read_data_subset.apply(packs);
@@ -459,9 +458,7 @@ fn check_packs<S: Open>(
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
-        let index = index?.1;
-        index_collector.extend(index.packs.clone());
-        for p in index.all_packs() {
+        for p in index?.1.all_packs() {
             let check_time = p.has_mark(); // Check if time is set for packs marked to delete
             let blob_type = p.blob_type();
             let pack_size = p.pack_size();
@@ -477,7 +474,7 @@ fn check_packs<S: Open>(
 
             // check offsests in index
             let mut expected_offset: u32 = 0;
-            let mut blobs = p.blobs;
+            let mut blobs = p.blobs.iter().collect_vec();
             blobs.sort_unstable();
             for blob in blobs {
                 if blob.tpe != blob_type {
@@ -499,6 +496,7 @@ fn check_packs<S: Open>(
                 }
                 expected_offset += blob.location.length;
             }
+            index_collector.extend([p]);
         }
     }
 
@@ -621,7 +619,11 @@ fn check_trees<S: Open>(
     snap_trees: Vec<TreeId>,
     collector: &CheckResultsCollector,
 ) -> RusticResult<BTreeSet<PackId>> {
-    let mut packs = BTreeSet::new();
+    let mut packs = snap_trees
+        .iter()
+        .filter_map(|id| index.get_tree(id))
+        .map(|entry| entry.pack)
+        .collect::<BTreeSet<_>>();
     let p = repo.progress_counter("checking trees...");
     let mut tree_streamer = TreeStreamerOnce::new(be, index, snap_trees, p)?;
     while let Some(item) = tree_streamer.next().transpose()? {
