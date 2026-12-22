@@ -174,19 +174,29 @@ impl ReadBackend for CachedBackend {
                 ),
             }
             // read full file, save to cache and return partial content
-            match self.be.read_full(tpe, id) {
-                Ok(data) => {
-                    let range = offset as usize..(offset + length) as usize;
-                    if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
-                        warn!(
-                            "Error in cache backend writing {tpe:?},{id}: {}",
-                            err.display_log()
-                        );
-                    }
-                    Ok(Bytes::copy_from_slice(&data.slice(range)))
-                }
-                error => error,
+            let data = self.be.read_full(tpe, id)?;
+            let range = offset as usize..offset as usize + length as usize;
+            // A file shorter than the range asked for (truncated, or an index entry
+            // pointing past its end) is an error, as a short read from the backend is,
+            // and is not cached.
+            if data.len() < range.end {
+                return Err(RusticError::new(
+                    ErrorKind::Backend,
+                    "File `{id}` of type `{tpe}` holds {size} bytes, too few to read {length} bytes at offset {offset}.",
+                )
+                .attach_context("id", id.to_string())
+                .attach_context("tpe", tpe.to_string())
+                .attach_context("size", data.len().to_string())
+                .attach_context("length", length.to_string())
+                .attach_context("offset", offset.to_string()));
             }
+            if let Err(err) = self.cache.write_bytes(tpe, id, &data.clone().into()) {
+                warn!(
+                    "Error in cache backend writing {tpe:?},{id}: {}",
+                    err.display_log()
+                );
+            }
+            Ok(Bytes::copy_from_slice(&data[range]))
         } else {
             self.be.read_partial(tpe, id, cacheable, offset, length)
         }
