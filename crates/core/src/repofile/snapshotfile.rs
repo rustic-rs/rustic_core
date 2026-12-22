@@ -710,7 +710,7 @@ impl SnapshotFile {
                 let ids: Vec<Id> = requests.ids.iter().map(|sn| **sn).collect();
                 let all_ids = requests.map_results(&[], ids_starts_with, ids);
 
-                Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p, false)
+                Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
             }
             Some(max_n) => {
                 let ids: BTreeMap<_, _> = requests
@@ -852,18 +852,16 @@ impl SnapshotFile {
         p: &Progress,
     ) -> RusticResult<Vec<Self>> {
         let ids = be.find_ids(FileType::Snapshot, ids)?;
-        Self::fill_missing(be, current, &ids, |_| true, p, false)
+        Self::fill_missing(be, current, &ids, |_| true, p)
     }
 
-    // helper func; `skip_removed` leaves out a snapshot that is gone when it is read, for `ids`
-    // that come from a listing rather than from the caller
+    // helper func
     fn fill_missing<B, F>(
         be: &B,
         current: Vec<Self>,
         ids: &[Id],
         mut filter: F,
         p: &Progress,
-        skip_removed: bool,
     ) -> RusticResult<Vec<Self>>
     where
         B: DecryptReadBackend,
@@ -875,27 +873,24 @@ impl SnapshotFile {
             .map(|id| SnapshotId::from(*id))
             .filter(|id| !snaps.contains_key(id))
             .collect();
-        let read = if skip_removed {
-            // a snapshot forgotten by another client since the listing is left out
-            be.read_list_but_removed::<Self>(missing_ids, p)?
-        } else {
-            be.stream_list::<Self>(missing_ids, p)?
-                .into_iter()
-                .collect::<RusticResult<_>>()?
-        };
-        for (id, snap) in read {
+        for res in be.stream_list::<Self>(missing_ids, p)? {
+            let (id, snap) = res?;
             if filter(&snap) {
                 let _ = snaps.insert(id, snap);
             }
         }
+        Ok(Self::in_order(ids, &snaps))
+    }
+
+    // the snapshots of `ids` that `snaps` holds, in the order of `ids`
+    fn in_order(ids: &[Id], snaps: &BTreeMap<SnapshotId, Self>) -> Vec<Self> {
         // sort back to original order + handle duplicates
-        Ok(ids
-            .iter()
+        ids.iter()
             .filter_map(|id| {
                 let id = SnapshotId::from(*id);
                 snaps.get(&id).map(|sn| Self::set_id((id, sn.clone())))
             })
-            .collect())
+            .collect()
     }
 
     // TODO: add documentation!
@@ -921,15 +916,19 @@ impl SnapshotFile {
     pub(crate) fn update_from_backend<B, F>(
         be: &B,
         current: Vec<Self>,
-        filter: F,
+        mut filter: F,
         p: &Progress,
     ) -> RusticResult<Vec<Self>>
     where
         B: DecryptReadBackend,
         F: FnMut(&Self) -> bool,
     {
-        let ids = be.list(FileType::Snapshot)?;
-        Self::fill_missing(be, current, &ids, filter, p, true)
+        let mut snaps: BTreeMap<_, _> = current.into_iter().map(|snap| (snap.id, snap)).collect();
+        // a snapshot another client rewrote or forgot since the listing lists them again
+        let (ids, read) =
+            be.read_all_but::<Self>(p, |id| snaps.contains_key(&SnapshotId::from(*id)))?;
+        snaps.extend(read.into_iter().filter(|(_, snap)| filter(snap)));
+        Ok(Self::in_order(&ids, &snaps))
     }
 
     /// Add tag lists to snapshot.
