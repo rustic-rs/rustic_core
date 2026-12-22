@@ -710,7 +710,7 @@ impl SnapshotFile {
                 let ids: Vec<Id> = requests.ids.iter().map(|sn| **sn).collect();
                 let all_ids = requests.map_results(&[], ids_starts_with, ids);
 
-                Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p)
+                Self::fill_missing(be, Vec::new(), all_ids.as_slice(), |_| true, p, false)
             }
             Some(max_n) => {
                 let ids: BTreeMap<_, _> = requests
@@ -852,16 +852,18 @@ impl SnapshotFile {
         p: &Progress,
     ) -> RusticResult<Vec<Self>> {
         let ids = be.find_ids(FileType::Snapshot, ids)?;
-        Self::fill_missing(be, current, &ids, |_| true, p)
+        Self::fill_missing(be, current, &ids, |_| true, p, false)
     }
 
-    // helper func
+    // helper func; `skip_removed` leaves out a snapshot that is gone when it is read, for `ids`
+    // that come from a listing rather than from the caller
     fn fill_missing<B, F>(
         be: &B,
         current: Vec<Self>,
         ids: &[Id],
         mut filter: F,
         p: &Progress,
+        skip_removed: bool,
     ) -> RusticResult<Vec<Self>>
     where
         B: DecryptReadBackend,
@@ -873,8 +875,15 @@ impl SnapshotFile {
             .map(|id| SnapshotId::from(*id))
             .filter(|id| !snaps.contains_key(id))
             .collect();
-        for res in be.stream_list::<Self>(missing_ids, p)? {
-            let (id, snap) = res?;
+        let read = if skip_removed {
+            // a snapshot forgotten by another client since the listing is left out
+            be.read_list_but_removed::<Self>(missing_ids, p)?
+        } else {
+            be.stream_list::<Self>(missing_ids, p)?
+                .into_iter()
+                .collect::<RusticResult<_>>()?
+        };
+        for (id, snap) in read {
             if filter(&snap) {
                 let _ = snaps.insert(id, snap);
             }
@@ -920,7 +929,7 @@ impl SnapshotFile {
         F: FnMut(&Self) -> bool,
     {
         let ids = be.list(FileType::Snapshot)?;
-        Self::fill_missing(be, current, &ids, filter, p)
+        Self::fill_missing(be, current, &ids, filter, p, true)
     }
 
     /// Add tag lists to snapshot.

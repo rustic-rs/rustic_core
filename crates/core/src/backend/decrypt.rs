@@ -1,7 +1,8 @@
-use std::{num::NonZeroU32, sync::Arc};
+use std::{collections::BTreeSet, num::NonZeroU32, sync::Arc};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, bounded};
+use log::warn;
 use rayon::{prelude::*, spawn};
 use zstd::stream::{copy_encode, decode_all, encode_all};
 
@@ -32,6 +33,11 @@ pub trait DecryptFullBackend: DecryptWriteBackend + DecryptReadBackend {}
 impl<T: DecryptWriteBackend + DecryptReadBackend> DecryptFullBackend for T {}
 
 type StreamResult<Id, F> = RusticResult<Receiver<RusticResult<(Id, F)>>>;
+
+pub(crate) mod constants {
+    /// How often a read of every listed file starts over when files were replaced meanwhile.
+    pub(crate) const MAX_LISTING_ATTEMPTS: usize = 3;
+}
 
 pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
     /// Decrypts the given data.
@@ -203,6 +209,116 @@ pub trait DecryptReadBackend: ReadBackend + Clone + 'static {
             });
         });
         Ok(rx)
+    }
+
+    /// Reads the files given, as `stream_list` does, and leaves out each file that fails to read
+    /// and is no longer listed afterwards: another client removed it meanwhile, as forget removes
+    /// snapshot files.
+    ///
+    /// Note: The result comes in arbitrary order!
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The list of files to read.
+    /// * `p` - The progress bar.
+    ///
+    /// # Errors
+    ///
+    /// * If a file that is still listed could not be read.
+    fn read_list_but_removed<F: RepoFile>(
+        &self,
+        list: Vec<F::Id>,
+        p: &Progress,
+    ) -> RusticResult<Vec<(F::Id, F)>> {
+        let ids: Vec<Id> = list.iter().map(|id| **id).collect();
+        let mut files = Vec::with_capacity(ids.len());
+        let mut failure = None;
+        for file in self.stream_list::<F>(list, p)? {
+            match file {
+                Ok(file) => files.push(file),
+                Err(err) => failure = failure.or(Some(err)),
+            }
+        }
+        let Some(err) = failure else {
+            return Ok(files);
+        };
+        let read: BTreeSet<_> = files.iter().map(|(id, _)| **id).collect();
+        let listed: BTreeSet<_> = self.list(F::TYPE)?.into_iter().collect();
+        if ids
+            .iter()
+            .any(|id| !read.contains(id) && listed.contains(id))
+        {
+            return Err(err);
+        }
+        warn!(
+            "{} files were removed while they were read, leaving them out: {}",
+            F::TYPE,
+            err.display_log()
+        );
+        Ok(files)
+    }
+
+    /// Reads every file of one listing of a file type, as `stream_all` does, into a state that
+    /// `init` starts and `add` extends with each file.
+    ///
+    /// Another client replaces files while they are read: prune and repair index write new
+    /// index files and then remove those they replace. A listed file that fails to read and is
+    /// no longer listed afterwards was replaced, so the files read are no longer one consistent
+    /// set: the read starts over from a new listing and a new state, at most
+    /// [`constants::MAX_LISTING_ATTEMPTS`] times. Any other failure is returned.
+    ///
+    /// # Arguments
+    ///
+    /// * `p` - The progress bar.
+    /// * `init` - What starts the state of a read.
+    /// * `add` - What adds a file to the state.
+    ///
+    /// # Errors
+    ///
+    /// * If the files could not be listed.
+    /// * If a file that is still listed could not be read, or files kept being replaced.
+    /// * If `add` fails.
+    fn read_all_listed<F: RepoFile, T>(
+        &self,
+        p: &Progress,
+        mut init: impl FnMut() -> T,
+        mut add: impl FnMut(&mut T, F::Id, F) -> RusticResult<()>,
+    ) -> RusticResult<T> {
+        let mut attempt = 1;
+        loop {
+            let list = self.list(F::TYPE)?;
+            let mut state = init();
+            let mut read = BTreeSet::new();
+            let mut failure = None;
+            for file in
+                self.stream_list::<F>(list.iter().map(|id| F::Id::from(*id)).collect(), p)?
+            {
+                match file {
+                    Ok((id, file)) => {
+                        _ = read.insert(*id);
+                        add(&mut state, id, file)?;
+                    }
+                    Err(err) => failure = failure.or(Some(err)),
+                }
+            }
+            let Some(err) = failure else {
+                return Ok(state);
+            };
+            let listed: BTreeSet<_> = self.list(F::TYPE)?.into_iter().collect();
+            let replaced = list
+                .iter()
+                .filter(|id| !read.contains(*id))
+                .all(|id| !listed.contains(id));
+            if !replaced || attempt == constants::MAX_LISTING_ATTEMPTS {
+                return Err(err);
+            }
+            warn!(
+                "{} files were replaced while they were read, reading them again: {}",
+                F::TYPE,
+                err.display_log()
+            );
+            attempt += 1;
+        }
     }
 }
 
