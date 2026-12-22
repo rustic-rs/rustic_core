@@ -260,7 +260,8 @@ pub(crate) fn check_repository<S: Open>(
         }
     }
 
-    let (index_collector, missing_packs) = check_packs(repo, be, hot_be.as_ref(), &collector)?;
+    let (index_collector, missing_packs, marked_packs) =
+        check_packs(repo, be, hot_be.as_ref(), &collector)?;
 
     if let Some(cache) = &cache {
         let p = repo.progress_spinner("cleaning up packs from cache...");
@@ -291,11 +292,17 @@ pub(crate) fn check_repository<S: Open>(
         .unwrap_or_default();
 
     if opts.read_data {
+        let mut read = BTreeSet::new();
+        // iterating the index yields its unmarked packs only
         let packs = index_be
             .into_index()
             .into_iter()
+            .chain(marked_packs)
             .filter(|p| !missing_packs.contains_key(&p.id))
-            .filter(|p| opts.read_data_unused || packs.contains(&p.id));
+            // prune marks a pack no index names with an entry without blobs, which nothing can read
+            .filter(|p| !p.blobs.is_empty())
+            .filter(|p| opts.read_data_unused || packs.contains(&p.id))
+            .filter(|p| read.insert(p.id)); // reads a pack listed twice once
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
         let packs = opts.read_data_subset.apply(packs);
@@ -450,21 +457,23 @@ type IndexPacks = BTreeMap<PackId, (u32, IndexMarkType)>;
 ///
 /// # Returns
 ///
-/// The index collector
+/// The index collector, the packs found missing and the marked packs
 fn check_packs<S: Open>(
     repo: &Repository<S>,
     be: &impl DecryptReadBackend,
     hot_be: Option<&impl ReadBackend>,
     collector: &CheckResultsCollector,
-) -> RusticResult<(IndexCollector, IndexPacks)> {
+) -> RusticResult<(IndexCollector, IndexPacks, Vec<IndexPack>)> {
     let mut packs = BTreeMap::new();
     let mut tree_packs = BTreeMap::new();
     let mut index_collector = IndexCollector::new(IndexType::Full);
+    let mut marked = Vec::new();
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let index = index?.1;
-        index_collector.extend(index.packs.clone());
+        index_collector.extend(index.clone().all_packs());
+        marked.extend(index.clone().all_packs().filter(IndexPack::has_mark));
         for p in index.all_packs() {
             let check_time = p.has_mark(); // Check if time is set for packs marked to delete
             let blob_type = p.blob_type();
@@ -518,7 +527,7 @@ fn check_packs<S: Open>(
     check_packs_list(be, &mut packs, collector)?;
     p.finish();
 
-    Ok((index_collector, packs))
+    Ok((index_collector, packs, marked))
 }
 
 // TODO: Add documentation
