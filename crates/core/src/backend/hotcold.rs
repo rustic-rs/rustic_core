@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     backend::{BytesList, FileType, ReadBackend, WriteBackend},
-    error::RusticResult,
+    error::{RusticError, RusticResult},
     id::Id,
 };
 
@@ -47,6 +47,10 @@ impl ReadBackend for HotColdBackend {
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         self.be.list_with_size(tpe)
+    }
+
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        self.be.list_with_size_and_errors(tpe)
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
@@ -108,5 +112,27 @@ impl WriteBackend for HotColdBackend {
             self.be_hot.remove(tpe, id, cacheable)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{backend::MockBackend, error::ErrorKind};
+
+    #[test]
+    fn list_with_size_and_errors_is_forwarded_to_the_cold_part() {
+        let id = Id::random();
+        let mut cold = MockBackend::new();
+        let _ = cold.expect_list_with_size_and_errors().returning(move |_| {
+            let error = RusticError::new(ErrorKind::Backend, "listing failed");
+            (vec![(id, 42)], vec![error])
+        });
+        let be = HotColdBackend::new(cold, MockBackend::new());
+
+        let (listed, errors) = be.list_with_size_and_errors(FileType::Pack);
+
+        assert_eq!(listed, vec![(id, 42)]);
+        assert_eq!(errors.len(), 1);
     }
 }

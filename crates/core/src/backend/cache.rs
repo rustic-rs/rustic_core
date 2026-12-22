@@ -88,6 +88,29 @@ impl ReadBackend for CachedBackend {
         Ok(list)
     }
 
+    /// Lists all files with their size of the given type, and the errors met while listing.
+    ///
+    /// Cached files that are not in the list are only removed if the list is complete.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the files to list.
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        let (list, errors) = self.be.list_with_size_and_errors(tpe);
+
+        if errors.is_empty()
+            && tpe.is_cacheable()
+            && let Err(err) = self.cache.remove_not_in_list(tpe, &list)
+        {
+            warn!(
+                "Error in cache backend removing files {tpe:?}: {}",
+                err.display_log()
+            );
+        }
+
+        (list, errors)
+    }
+
     /// Reads full data of the given file.
     ///
     /// # Arguments
@@ -656,5 +679,33 @@ impl Cache {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MockBackend;
+
+    #[test]
+    fn cache_is_not_purged_if_listing_is_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(RepositoryId::default(), Some(dir.path().to_path_buf())).unwrap();
+        let id = Id::random();
+        let path = cache.path(FileType::Snapshot, &id);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"snapshot").unwrap();
+        let mut mock = MockBackend::new();
+        let _ = mock.expect_list_with_size_and_errors().returning(|_| {
+            let error = RusticError::new(ErrorKind::Backend, "listing failed");
+            (Vec::new(), vec![error])
+        });
+        let be = CachedBackend::new_cache(Arc::new(mock), cache);
+
+        let (listed, errors) = be.list_with_size_and_errors(FileType::Snapshot);
+
+        assert_eq!(listed, Vec::<(Id, u32)>::new());
+        assert_eq!(errors.len(), 1);
+        assert!(path.exists());
     }
 }

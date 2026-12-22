@@ -4,7 +4,7 @@ use bytes::Bytes;
 
 use crate::{
     backend::{BytesList, FileType, ReadBackend, WriteBackend},
-    error::RusticResult,
+    error::{RusticError, RusticResult},
     id::Id,
 };
 
@@ -33,6 +33,10 @@ impl ReadBackend for WarmUpAccessBackend {
 
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         self.be.list_with_size(tpe)
+    }
+
+    fn list_with_size_and_errors(&self, tpe: FileType) -> (Vec<(Id, u32)>, Vec<Box<RusticError>>) {
+        self.be.list_with_size_and_errors(tpe)
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
