@@ -179,6 +179,10 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 
     let mut state = RepairState::new(opts, repo.index());
     let modifier = TreeModifier::new(be, repo.index(), config_file, dry_run)?;
+    // The repaired snapshots are saved once the packs and the index holding their new trees
+    // are written, as rewrite and restic do: a copy saved before would name trees in no index
+    // until then, or for good after a failed write or a stop.
+    let mut repaired = Vec::new();
 
     for mut snap in snapshots {
         let snap_id = snap.id;
@@ -211,14 +215,18 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
                 if dry_run {
                     info!("would have modified snapshot {snap_id}.");
                 } else {
-                    let new_id = be.save_file(&snap)?;
-                    info!("saved modified snapshot as {new_id}.");
+                    repaired.push(snap);
                 }
                 state.delete.push(snap_id);
             }
         }
     }
     modifier.finalize()?;
+
+    for snap in repaired {
+        let new_id = be.save_file(&snap)?;
+        info!("saved modified snapshot {} as {new_id}.", snap.id);
+    }
 
     if opts.delete {
         if dry_run {
