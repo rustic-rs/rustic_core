@@ -1470,18 +1470,10 @@ fn find_used_blobs<S>(
     let ignore_snaps: BTreeSet<_> = ignore_snaps.iter().collect();
 
     let p = repo.progress_counter("reading snapshots...");
-    let list: Vec<_> = be
-        .list(FileType::Snapshot)?
-        .into_iter()
-        .map(SnapshotId::from)
-        .filter(|id| !ignore_snaps.contains(&id))
-        .collect();
-    // a snapshot forgotten by another client since the listing is left out
-    let snap_trees: Vec<_> = be
-        .read_list_but_removed::<SnapshotFile>(list, &p)?
-        .into_iter()
-        .map(|(_, snap)| snap.tree)
-        .collect();
+    // a snapshot another client rewrote or forgot since the listing lists them again
+    let (_, snaps) =
+        be.read_all_but::<SnapshotFile>(&p, |id| ignore_snaps.contains(&SnapshotId::from(*id)))?;
+    let snap_trees: Vec<_> = snaps.into_iter().map(|(_, snap)| snap.tree).collect();
     p.finish();
 
     let mut ids: BTreeMap<_, _> = snap_trees
