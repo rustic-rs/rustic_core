@@ -75,6 +75,16 @@ impl EntriesVariants {
             .map(|index| &entries[index])
     }
 
+    /// Every entry of `id`, which sit side by side as the entries are sorted by id.
+    fn find_all(&self, id: &BlobId) -> &[SortedEntry] {
+        let Self::FullEntries(entries) = self else {
+            return &[];
+        };
+        let start = entries.partition_point(|e| e.id < *id);
+        let count = entries[start..].iter().take_while(|e| e.id == *id).count();
+        &entries[start..start + count]
+    }
+
     fn contains(&self, id: &BlobId) -> bool {
         match self {
             Self::FullEntries(entries) => entries.binary_search_by_key(id, |e| e.id).is_ok(),
@@ -283,6 +293,23 @@ impl ReadIndex for Index {
         };
 
         entry_in(&tc.packs, &tc.entries).or_else(|| entry_in(&tc.marked_packs, &tc.marked_entries))
+    }
+
+    fn get_ids<'a>(
+        &'a self,
+        blob_type: BlobType,
+        id: &'a BlobId,
+    ) -> impl Iterator<Item = IndexEntry> + 'a {
+        let tc = &self.0[blob_type];
+        let entries_in = move |packs: &'a [PackId], entries: &'a EntriesVariants| {
+            entries.find_all(id).iter().map(move |entry| IndexEntry {
+                blob_type,
+                pack: packs[entry.pack_idx as usize],
+                location: entry.location,
+            })
+        };
+
+        entries_in(&tc.packs, &tc.entries).chain(entries_in(&tc.marked_packs, &tc.marked_entries))
     }
 
     fn total_size(&self, blob_type: BlobType) -> u64 {

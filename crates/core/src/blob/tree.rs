@@ -140,16 +140,14 @@ impl Tree {
         index: &impl ReadGlobalIndex,
         id: TreeId,
     ) -> RusticResult<Self> {
-        let data = index
-            .get_tree(&id)
-            .ok_or_else(|| {
-                RusticError::new(
-                    ErrorKind::Internal,
-                    "Tree ID `{tree_id}` not found in index",
-                )
-                .attach_context("tree_id", id.to_string())
-            })?
-            .read_data(be, &BlobId::from(*id))?;
+        let entry = index.get_tree(&id).ok_or_else(|| {
+            RusticError::new(
+                ErrorKind::Internal,
+                "Tree ID `{tree_id}` not found in index",
+            )
+            .attach_context("tree_id", id.to_string())
+        })?;
+        let data = index.read_blob(be, entry, &BlobId::from(*id))?;
 
         let tree = serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(

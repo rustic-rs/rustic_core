@@ -6,7 +6,7 @@ use crate::{
     backend::node::{Node, NodeType},
     blob::{BlobId, BlobType, DataId},
     error::{ErrorKind, RusticError, RusticResult},
-    index::ReadIndex,
+    index::{IndexEntry, ReadIndex},
     repository::{IndexedFull, Repository},
 };
 
@@ -60,11 +60,14 @@ pub(crate) fn dump<S: IndexedFull>(
         .collect::<RusticResult<_>>()?;
 
     let be = repo.dbe();
+    let index = repo.index();
     scope(|s| -> RusticResult<()> {
         index_entries
             .iter()
             .zip(content)
-            .parallel_map_scoped(s, |(ie, id)| ie.read_data(be, &BlobId::from(**id)))
+            .parallel_map_scoped(s, |(ie, id): (&IndexEntry, &DataId)| {
+                index.read_blob(be, *ie, &BlobId::from(**id))
+            })
             .try_for_each(|res| write_blob(w, &res?))
     })
 }

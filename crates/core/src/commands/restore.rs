@@ -24,8 +24,9 @@ use crate::{
         local_destination::{LocalDestination, LocalDestinationErrorKind},
         node::{Node, NodeType},
     },
-    blob::{BlobId, BlobLocation, BlobLocations, DataId},
+    blob::{BlobId, BlobLocation, BlobLocations, BlobType, DataId},
     error::{ErrorKind, RusticError, RusticResult},
+    index::{IndexEntry, ReadIndex},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
 };
@@ -154,6 +155,7 @@ pub(crate) fn restore_repository<S: IndexedTree>(
         &file_infos.names,
         file_infos.file_lengths,
         file_infos.r,
+        &file_infos.others,
         file_infos.restore_size,
         holes.as_deref(),
     )?;
@@ -560,17 +562,40 @@ impl PackInfo {
 ///
 /// * If the length of a file could not be set.
 /// * If the restore failed.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn restore_contents<S: Open>(
     repo: &Repository<S>,
     dest: &LocalDestination,
     filenames: &Filenames,
     file_lengths: Vec<u64>,
     restore_info: RestoreInfo,
+    others: &BTreeMap<DataId, Vec<IndexEntry>>,
     restore_size: u64,
     holes: Option<&[bool]>,
 ) -> RusticResult<()> {
     let be = repo.dbe();
+
+    // A blob that fails to read from its pack is read from another copy the index holds, as
+    // restic's `LoadBlob` tries every location of a blob; `None` where no other copy reads.
+    let from_other_copy = |pack_id: &PackId, id: &DataId, err: &RusticError| {
+        let copies = others.get(id)?;
+        warn!(
+            "reading blob {id} from pack {pack_id} failed, reading another copy: {}",
+            err.display_log()
+        );
+        copies.iter().find_map(|entry| {
+            entry
+                .read_data(be, &BlobId::from(**id))
+                .inspect_err(|other_err| {
+                    warn!(
+                        "reading blob {id} from pack {} failed too: {}",
+                        entry.pack,
+                        other_err.display_log()
+                    );
+                })
+                .ok()
+        })
+    };
 
     // first create needed empty files, as they are not created later.
     for (i, size) in file_lengths.iter().enumerate() {
@@ -673,36 +698,52 @@ fn restore_contents<S: Open>(
                             be.read_partial(FileType::Pack, &pack_id, false, offset, length)
                         }
                     };
-                    let read_data = match read_data {
-                        Ok(read_data) => read_data,
-                        Err(err) => {
+                    // a pack that fails to read is read blob by blob from other copies
+                    let (read_data, mut read_err) = match read_data {
+                        Ok(read_data) => (Some(read_data), None),
+                        Err(err) if from_file.is_some() => {
                             fail(err);
                             return;
                         }
+                        Err(err) => (None, Some(err)),
                     };
 
                     // save into needed files in parallel
                     for (bl, (id, name_dests)) in blobs {
                         let size = bl.data_length().into();
-                        let data = if from_file.is_some() {
-                            read_data.clone()
-                        } else {
+                        let decoded = read_data.as_ref().map(|read_data| {
+                            if from_file.is_some() {
+                                return Ok(read_data.clone());
+                            }
                             let start = usize::try_from(bl.offset - offset)
                                 .expect("convert from u32 to usize should not fail!");
                             let end = usize::try_from(bl.offset + bl.length - offset)
                                 .expect("convert from u32 to usize should not fail!");
-                            match be
-                                .read_encrypted_from_partial(
-                                    &read_data[start..end],
-                                    bl.uncompressed_length,
-                                )
-                                .and_then(|data| {
-                                    BlobId::from(*id).verify(&data)?;
-                                    Ok(data)
-                                }) {
-                                Ok(data) => data,
-                                Err(err) => {
+                            be.read_encrypted_from_partial(
+                                &read_data[start..end],
+                                bl.uncompressed_length,
+                            )
+                            .and_then(|data| {
+                                BlobId::from(*id).verify(&data)?;
+                                Ok(data)
+                            })
+                        });
+                        let data = match decoded {
+                            Some(Ok(data)) => data,
+                            Some(Err(err)) => {
+                                if let Some(data) = from_other_copy(&pack_id, &id, &err) {
+                                    data
+                                } else {
                                     fail(err);
+                                    return;
+                                }
+                            }
+                            None => {
+                                let err = read_err.as_deref().expect("a failed read has its error");
+                                if let Some(data) = from_other_copy(&pack_id, &id, err) {
+                                    data
+                                } else {
+                                    fail(read_err.take().expect("a failed read has its error"));
                                     return;
                                 }
                             }
@@ -781,6 +822,9 @@ pub struct RestorePlan {
     existed: Vec<bool>,
     /// The restore information
     r: RestoreInfo,
+    /// The other index entries of each blob the index holds more than once, which are read
+    /// where the entry in `r` fails
+    others: BTreeMap<DataId, Vec<IndexEntry>>,
     /// candidates for hardlinks
     hardlink_candidates: BTreeMap<HardlinkKey, PathBuf>,
     /// The total restore size
@@ -898,7 +942,20 @@ impl RestorePlan {
         let mut file_pos = 0;
         let mut has_unmatched = false;
         for id in file.content.iter().flatten() {
-            let ie = repo.get_index_entry(id)?;
+            let blob_id = BlobId::from(**id);
+            let mut entries = repo.index().get_ids(BlobType::Data, &blob_id);
+            let ie = entries.next().ok_or_else(|| {
+                RusticError::new(
+                    ErrorKind::Internal,
+                    "Blob ID `{id}` not found in index, but should be there.",
+                )
+                .attach_context("id", blob_id.to_string())
+                .ask_report()
+            })?;
+            let others: Vec<_> = entries.collect();
+            if !others.is_empty() {
+                _ = self.others.insert(*id, others);
+            }
             let bl = ie.location;
             let length: u64 = bl.data_length().into();
 
