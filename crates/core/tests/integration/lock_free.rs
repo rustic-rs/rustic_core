@@ -11,7 +11,7 @@ use bytes::Bytes;
 use tempfile::tempdir;
 
 use rustic_core::{
-    BackupOptions, BytesList, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus,
+    BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus,
     KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend, RepairIndexOptions,
     Repository, RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
     repofile::{MasterKey, SnapshotFile},
@@ -239,4 +239,130 @@ fn repair_index_keeps_a_pack_written_between_its_listings() -> Result<()> {
     assert_eq!(packs, 4, "both backups' data and tree packs exist");
     let after = client(storage, &key)?.to_indexed()?;
     every_file_reads(&after)
+}
+
+/// Right after the first client lists the index files, the second rewrites
+/// the index as prune does: new index files first, then the old ones removed.
+fn rewrite_index_after_listing(hooked: &Hooked, second: Repository<OpenStatus>) {
+    hooked.after_listing(FileType::Index, move || {
+        second
+            .repair_index(&RepairIndexOptions::default().read_all(true), false)
+            .expect("the second client's index rewrite");
+    });
+}
+
+/// An index file another client replaces between this client's listing and
+/// its read does not fail the index load, and the load sees every pack.
+#[test]
+fn index_load_survives_an_index_file_replaced_after_the_listing() -> Result<()> {
+    let (hooked, first, second, _) = two_clients(&["a", "b"])?;
+    rewrite_index_after_listing(&hooked, second);
+
+    let indexed = match first.to_indexed() {
+        Ok(indexed) => indexed,
+        Err(err) => panic!("the index load fails: {}", err.display_log()),
+    };
+    // Every file reads through the loaded index.
+    every_file_reads(&indexed)
+}
+
+/// Check's index read survives an index file replaced after its listing, and
+/// finds no damage.
+#[test]
+fn check_survives_an_index_file_replaced_after_the_listing() -> Result<()> {
+    let (hooked, first, second, _) = two_clients(&["a", "b"])?;
+    rewrite_index_after_listing(&hooked, second);
+
+    let results = match first.check(CheckOptions::default().read_data(true)) {
+        Ok(results) => results,
+        Err(err) => panic!("check fails: {}", err.display_log()),
+    };
+    assert!(results.is_ok().is_ok(), "{results:?}");
+    Ok(())
+}
+
+/// Prune's index read survives an index file replaced after its listing.
+#[test]
+fn prune_plan_survives_an_index_file_replaced_after_the_listing() -> Result<()> {
+    let (hooked, first, second, key) = two_clients(&["a", "b"])?;
+    let storage = hooked.inner.clone();
+    rewrite_index_after_listing(&hooked, second);
+
+    let opts = PruneOptions::default();
+    let plan = match first.prune_plan(&opts) {
+        Ok(plan) => plan,
+        Err(err) => panic!("prune plan fails: {}", err.display_log()),
+    };
+    first.prune(&opts, plan)?;
+    every_file_reads(&client(storage, &key)?.to_indexed()?)
+}
+
+/// A snapshot another client forgets between this client's listing and its
+/// read does not fail loading all snapshots.
+#[test]
+fn snapshot_load_survives_a_snapshot_forgotten_after_the_listing() -> Result<()> {
+    let (hooked, first, second, _) = two_clients(&["a", "b"])?;
+    let storage = hooked.inner.clone();
+
+    // The second client forgets one snapshot right after the first lists them.
+    hooked.after_listing(FileType::Snapshot, move || {
+        let snaps = second
+            .get_all_snapshots()
+            .expect("the second client's list");
+        second
+            .delete_snapshots(&[snaps[0].id])
+            .expect("the second client's forget");
+    });
+    let snaps = match first.get_all_snapshots() {
+        Ok(snaps) => snaps,
+        Err(err) => panic!("loading the snapshots fails: {}", err.display_log()),
+    };
+    assert_eq!(snaps.len(), 1, "the remaining snapshot is loaded");
+    assert_eq!(storage.list(FileType::Snapshot)?.len(), 1);
+    Ok(())
+}
+
+/// Prune's snapshot read survives a snapshot forgotten after its listing.
+#[test]
+fn prune_plan_survives_a_snapshot_forgotten_after_the_listing() -> Result<()> {
+    let (hooked, first, second, key) = two_clients(&["a", "b"])?;
+    let storage = hooked.inner.clone();
+
+    hooked.after_listing(FileType::Snapshot, move || {
+        let snaps = second
+            .get_all_snapshots()
+            .expect("the second client's list");
+        second
+            .delete_snapshots(&[snaps[0].id])
+            .expect("the second client's forget");
+    });
+    let opts = PruneOptions::default();
+    let plan = match first.prune_plan(&opts) {
+        Ok(plan) => plan,
+        Err(err) => panic!("prune plan fails: {}", err.display_log()),
+    };
+    first.prune(&opts, plan)?;
+    every_file_reads(&client(storage, &key)?.to_indexed()?)
+}
+
+/// An index file that fails to read and is still listed fails the load, as
+/// before: only a file gone from the listing counts as replaced.
+#[test]
+fn index_load_fails_on_a_listed_index_file_that_does_not_read() -> Result<()> {
+    let (hooked, first, _, _) = two_clients(&["a"])?;
+    let storage = hooked.inner.clone();
+    let index = storage.list(FileType::Index)?[0];
+    storage.remove(FileType::Index, &index, false)?;
+    storage.write_bytes(
+        FileType::Index,
+        &index,
+        false,
+        Bytes::from("damaged").into(),
+    )?;
+
+    assert!(
+        first.to_indexed().is_err(),
+        "the damaged index file is skipped"
+    );
+    Ok(())
 }
