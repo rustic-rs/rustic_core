@@ -10,6 +10,7 @@ use log::{trace, warn};
 use reqwest::{
     Body, Client, Response, StatusCode, Url,
     header::{CONTENT_LENGTH, HeaderMap, HeaderValue, LOCATION},
+    redirect::Policy,
 };
 use serde::Deserialize;
 use tokio::runtime::Runtime;
@@ -18,7 +19,7 @@ use rustic_core::{
     BytesList, ErrorKind, FileType, Id, ReadBackend, RusticError, RusticResult, WriteBackend,
 };
 
-use crate::reqwest::reqwest_client;
+use crate::reqwest::{build_client, reqwest_client, reqwest_client_builder};
 
 /// joining URL failed on: `{0}`
 #[derive(thiserror::Error, Clone, Copy, Debug, displaydoc::Display)]
@@ -119,8 +120,12 @@ fn construct_backoff_error(err: RequestError) -> Box<RusticError> {
 pub struct RestBackend {
     /// The url of the backend.
     url: Url,
-    /// The client to use.
+    /// The client to use for reads.
     client: Client,
+    /// The client to use for writes, removals and the creation, which follows no redirect: a
+    /// `301`, `302` or `303` is followed with a `GET`, whose answer, such as a sign-in page's,
+    /// would read as the write's success though nothing was stored.
+    write_client: Client,
     /// The ``BackoffBuilder`` we use
     backoff: ExponentialBuilder,
 }
@@ -198,6 +203,8 @@ impl RestBackend {
         _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
         let client = reqwest_client(&options)?;
+        let write_client =
+            build_client(reqwest_client_builder(&options)?.redirect(Policy::none()))?;
 
         // backon doesn't allow us to specify `None` for `max_delay`
         // see <https://github.com/Xuanwo/backon/pull/160>
@@ -227,6 +234,7 @@ impl RestBackend {
         Ok(Self {
             url,
             client,
+            write_client,
             backoff,
         })
     }
@@ -466,7 +474,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = successful(self.client.post(url.clone()).send().await?)?;
+                _ = successful(self.write_client.post(url.clone()).send().await?)?;
                 Ok(())
             })
         })
@@ -511,7 +519,7 @@ impl WriteBackend for RestBackend {
             let body = Body::wrap_stream(stream);
             runtime().block_on(async {
                 let response = self
-                    .client
+                    .write_client
                     .post(url.clone())
                     .header(CONTENT_LENGTH, length)
                     .body(body)
@@ -543,7 +551,7 @@ impl WriteBackend for RestBackend {
 
         self.retry_notify(|| {
             runtime().block_on(async {
-                _ = successful(self.client.delete(url.clone()).send().await?)?;
+                _ = successful(self.write_client.delete(url.clone()).send().await?)?;
                 Ok(())
             })
         })
@@ -678,6 +686,44 @@ mod tests {
         let requests: Vec<_> = received.try_iter().collect();
         assert_eq!(requests.len(), 1, "a redirect is not retried: {requests:?}");
         assert!(requests[0].starts_with("POST /data/"), "{requests:?}");
+    }
+
+    #[test]
+    fn writes_follow_no_redirect_a_get_would_answer() {
+        // a sign-in page before the server: a `GET` of it succeeds, and nothing is stored
+        for status in ["301", "302", "303"] {
+            let (addr, received) = serve(match status {
+                "301" => |method| match method {
+                    "GET" => "200 OK",
+                    _ => "301 Moved Permanently\r\nlocation: /login",
+                },
+                "302" => |method| match method {
+                    "GET" => "200 OK",
+                    _ => "302 Found\r\nlocation: /login",
+                },
+                _ => |method| match method {
+                    "GET" => "200 OK",
+                    _ => "303 See Other\r\nlocation: /login",
+                },
+            });
+            let options = BTreeMap::from([("retry".to_string(), "1".to_string())]);
+            let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+            let id = Id::default();
+
+            let results = [
+                backend.write_bytes(FileType::Pack, &id, false, vec![1u8; 1024].into()),
+                backend.remove(FileType::Pack, &id, false),
+                backend.create(),
+            ];
+
+            for result in results {
+                let message = result.expect_err("the request did nothing").to_string();
+                assert!(message.contains(status), "{message}");
+                assert!(message.contains("/login"), "{message}");
+            }
+            let requests: Vec<_> = received.try_iter().collect();
+            assert_eq!(requests.len(), 3, "no redirect is followed: {requests:?}");
+        }
     }
 
     #[test]
