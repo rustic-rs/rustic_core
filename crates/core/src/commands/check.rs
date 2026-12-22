@@ -453,53 +453,65 @@ fn check_packs<S: Open>(
     hot_be: Option<&impl ReadBackend>,
     collector: &CheckResultsCollector,
 ) -> RusticResult<(IndexCollector, IndexPacks)> {
-    let mut packs = BTreeMap::new();
-    let mut tree_packs = BTreeMap::new();
-    let mut index_collector = IndexCollector::new(IndexType::Full);
-
     let p = repo.progress_counter("reading index...");
-    for index in be.stream_all::<IndexFile>(&p)? {
-        let index = index?.1;
-        index_collector.extend(index.packs.clone());
-        for p in index.all_packs() {
-            let check_time = p.has_mark(); // Check if time is set for packs marked to delete
-            let blob_type = p.blob_type();
-            let pack_size = p.pack_size();
-            _ = packs.insert(p.id, (pack_size, p.mark));
-            if hot_be.is_some() && blob_type == BlobType::Tree {
-                _ = tree_packs.insert(p.id, (pack_size, p.mark));
-            }
-
-            // Check if time is set _
-            if check_time && p.time.is_none() {
-                collector.add_error(CheckError::PackTimeNotSet { id: p.id });
-            }
-
-            // check offsests in index
-            let mut expected_offset: u32 = 0;
-            let mut blobs = p.blobs;
-            blobs.sort_unstable();
-            for blob in blobs {
-                if blob.tpe != blob_type {
-                    collector.add_error(CheckError::PackBlobTypesMismatch {
-                        id: p.id,
-                        blob_id: blob.id,
-                        blob_type: blob.tpe,
-                        expected: blob_type,
-                    });
+    // An index file replaced by another client meanwhile reads the index again, so the errors
+    // found in the index files are added only once it is read.
+    let (index_collector, mut packs, tree_packs, errors) = be.read_all_listed::<IndexFile, _>(
+        &p,
+        || {
+            (
+                IndexCollector::new(IndexType::Full),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                Vec::new(),
+            )
+        },
+        |(index_collector, packs, tree_packs, errors), _, index| {
+            index_collector.extend(index.packs.clone());
+            for p in index.all_packs() {
+                let check_time = p.has_mark(); // Check if time is set for packs marked to delete
+                let blob_type = p.blob_type();
+                let pack_size = p.pack_size();
+                _ = packs.insert(p.id, (pack_size, p.mark));
+                if hot_be.is_some() && blob_type == BlobType::Tree {
+                    _ = tree_packs.insert(p.id, (pack_size, p.mark));
                 }
 
-                if blob.location.offset != expected_offset {
-                    collector.add_error(CheckError::PackBlobOffsetMismatch {
-                        id: p.id,
-                        blob_id: blob.id,
-                        offset: blob.location.offset,
-                        expected: expected_offset,
-                    });
+                // Check if time is set _
+                if check_time && p.time.is_none() {
+                    errors.push(CheckError::PackTimeNotSet { id: p.id });
                 }
-                expected_offset += blob.location.length;
+
+                // check offsests in index
+                let mut expected_offset: u32 = 0;
+                let mut blobs = p.blobs;
+                blobs.sort_unstable();
+                for blob in blobs {
+                    if blob.tpe != blob_type {
+                        errors.push(CheckError::PackBlobTypesMismatch {
+                            id: p.id,
+                            blob_id: blob.id,
+                            blob_type: blob.tpe,
+                            expected: blob_type,
+                        });
+                    }
+
+                    if blob.location.offset != expected_offset {
+                        errors.push(CheckError::PackBlobOffsetMismatch {
+                            id: p.id,
+                            blob_id: blob.id,
+                            offset: blob.location.offset,
+                            expected: expected_offset,
+                        });
+                    }
+                    expected_offset += blob.location.length;
+                }
             }
-        }
+            Ok(())
+        },
+    )?;
+    for error in errors {
+        collector.add_error(error);
     }
 
     p.finish();
