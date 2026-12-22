@@ -640,8 +640,16 @@ fn check_trees<S: Open>(
         .collect();
     let p = repo.progress_counter("checking trees...");
     let mut tree_streamer = TreeStreamerOnce::new(be, index, snap_trees, p)?;
-    while let Some(item) = tree_streamer.next().transpose()? {
-        let (path, tree) = item;
+    for item in &mut tree_streamer {
+        // A tree that fails to load is reported, and the walk goes on with every other tree,
+        // as restic's check does; the packs reached are still read.
+        let (path, tree) = match item {
+            Ok(item) => item,
+            Err(err) => {
+                collector.add_error(CheckError::ErrorCheckingTrees { source: err });
+                continue;
+            }
+        };
         for node in tree.nodes {
             match node.node_type {
                 NodeType::File => node.content.as_ref().map_or_else(
