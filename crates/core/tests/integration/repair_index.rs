@@ -11,7 +11,7 @@ use rustic_core::{
     BackupOptions, BytesList, CheckOptions, ConfigOptions, Credentials, ErrorKind, FileType, Id,
     KeyOptions, OpenStatus, PathList, ReadBackend, RepairIndexOptions, Repository,
     RepositoryBackends, RepositoryOptions, RusticError, RusticResult, WriteBackend,
-    repofile::{MasterKey, SnapshotFile},
+    repofile::{IndexFile, MasterKey, SnapshotFile},
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 
@@ -143,5 +143,29 @@ fn test_repair_index_read_all_replaces_the_index() -> Result<()> {
     assert!(!before.contains(&after[0]), "both old ones are removed");
     repo.check(CheckOptions::default().read_data(true))?
         .is_ok()?;
+    Ok(())
+}
+
+/// A pack cut shorter than its header, down to less than the header's length field, is removed
+/// from the index rather than read past its start.
+#[test]
+fn test_repair_index_removes_a_pack_shorter_than_its_header() -> Result<()> {
+    for size in [0, 3, 4, 20] {
+        let (be, repo) = repository_with_two_index_files()?;
+        let (id, full) = be.list_with_size(FileType::Pack)?[0];
+        let start = be.read_partial(FileType::Pack, &id, false, 0, size)?;
+        assert!(size < full);
+        be.remove(FileType::Pack, &id, false)?;
+        be.write_bytes(FileType::Pack, &id, false, start.into())?;
+
+        repo.repair_index(&RepairIndexOptions::default(), false)?;
+
+        let mut packs = Vec::new();
+        for file in repo.stream_files::<IndexFile>()? {
+            packs.extend(file?.1.packs.iter().map(|pack| *pack.id));
+        }
+        assert_eq!(packs.len(), 3, "size {size}");
+        assert!(!packs.contains(&id), "size {size}");
+    }
     Ok(())
 }
