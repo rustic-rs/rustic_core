@@ -12,7 +12,7 @@ use bytesize::ByteSize;
 use derive_setters::Setters;
 use displaydoc::Display;
 use itertools::Itertools;
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use log::{debug, error, warn};
 use rand::{Rng, prelude::SliceRandom, rng};
 use rayon::prelude::{IntoParallelIterator, ParallelIterator};
@@ -105,7 +105,7 @@ impl ReadSubsetOption {
 
 /// parses n/m including named settings depending on current date
 #[allow(clippy::cast_sign_loss)] // we only use safe casts
-fn parse_n_m(now: &Zoned, n_in: &str, m_in: &str) -> Result<(u32, u32), ParseIntError> {
+fn parse_n_m(now: &ZonedDateTime, n_in: &str, m_in: &str) -> Result<(u32, u32), ParseIntError> {
     let n = match n_in {
         "hourly" => (now.day_of_year() as u32 - 1) * 24 + (now.hour() as u32),
         "daily" => now.day_of_year() as u32 - 1,
@@ -148,7 +148,7 @@ impl FromStr for ReadSubsetOption {
 
             Self::Percentage(percentage)
         } else if let Some((n, m)) = s.split_once('/') {
-            let now = Zoned::now();
+            let now = ZonedDateTime::now();
             let subset = parse_n_m(&now, n, m).map_err(
                 |err|
                     RusticError::with_source(

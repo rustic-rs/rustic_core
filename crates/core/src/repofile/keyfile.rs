@@ -1,4 +1,4 @@
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rand::{Rng, rng};
 use scrypt::Params;
 use serde_derive::{Deserialize, Serialize};
@@ -63,7 +63,7 @@ pub struct KeyFile {
 
     #[serde_as(as = "Option<RusticTime>")]
     /// Creation time of the key
-    pub created: Option<Zoned>,
+    pub created: Option<ZonedDateTime>,
 
     /// The used key derivation function (currently only `scrypt`)
     pub kdf: String,
@@ -263,7 +263,7 @@ impl KeyFile {
             n: 2_u32.pow(u32::from(params.log_n())),
             r: params.r(),
             p: params.p(),
-            created: with_created.then(Zoned::now),
+            created: with_created.then(ZonedDateTime::now),
             data,
             salt,
         })

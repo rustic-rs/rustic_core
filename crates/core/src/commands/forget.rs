@@ -1,7 +1,7 @@
 //! `forget` subcommand
 
 use derive_setters::Setters;
-use jiff::{Span, Zoned};
+use jiff::{Span, ZonedDateTime};
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{DisplayFromStr, serde_as, skip_serializing_none};
 
@@ -57,7 +57,7 @@ impl ForgetGroups {
     pub fn from_grouped_snapshots_with_retention(
         g: Grouped<SnapshotFile>,
         keep: &KeepOptions,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Self> {
         let groups = g
             .groups
@@ -80,7 +80,7 @@ impl ForgetGroups {
     /// * `g` - The grouped snapshots.
     /// * `now` - Time to be used to evaluate the delete option; typically now
     #[must_use]
-    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &Zoned) -> Self {
+    pub fn from_snapshots(snapshots: Vec<SnapshotFile>, now: &ZonedDateTime) -> Self {
         let snapshots = snapshots
             .into_iter()
             .map(|sn| {
@@ -348,10 +348,13 @@ fn equal_month(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
 ///
 /// # Returns
 ///
-/// Whether the week of the snapshots is equal
+/// Whether the ISO week of the snapshots is equal
+///
+/// An ISO week belongs to the ISO week-numbering year, which differs from the
+/// calendar year for the days around New Year, so both are compared.
 fn equal_week(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
-    equal_year(sn1, sn2)
-        && sn1.time.clone().iso_week_date().week() == sn2.time.clone().iso_week_date().week()
+    let (week1, week2) = (sn1.time.iso_week_date(), sn2.time.iso_week_date());
+    week1.year() == week2.year() && week1.week() == week2.week()
 }
 
 /// Evaluate the day of the given snapshots
@@ -440,7 +443,7 @@ impl KeepOptions {
         sn: &SnapshotFile,
         last: Option<&SnapshotFile>,
         has_next: bool,
-        latest_time: &Zoned,
+        latest_time: &ZonedDateTime,
     ) -> Vec<&str> {
         type MatchParameters<'a> = (
             CheckFunction,
@@ -570,7 +573,7 @@ impl KeepOptions {
     pub fn apply(
         &self,
         mut snapshots: Vec<SnapshotFile>,
-        now: &Zoned,
+        now: &ZonedDateTime,
     ) -> RusticResult<Vec<ForgetSnapshot>> {
         if !self.is_valid() {
             return Err(RusticError::new(
@@ -638,8 +641,8 @@ mod tests {
     struct ForgetResult(Vec<(Timestamp, bool, Vec<String>)>);
 
     // helper for parsing times
-    fn parse_time(time: &str) -> Result<Zoned> {
-        Ok(DateTime::from_str(time)?.to_zoned(TimeZone::UTC)?)
+    fn parse_time(time: &str) -> Result<ZonedDateTime> {
+        Ok(DateTime::from_str(time)?.to_zoned_datetime(TimeZone::UTC)?)
     }
 
     #[fixture]
@@ -829,6 +832,47 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::one_iso_week_across_new_year("2024-12-30 10:00:00", "2025-01-02 10:00:00", true)]
+    #[case::week_53_across_new_year("2026-12-31 10:00:00", "2027-01-03 10:00:00", true)]
+    #[case::week_1_of_two_iso_years("2024-01-01 10:00:00", "2024-12-30 10:00:00", false)]
+    #[case::week_52_and_53("2026-12-27 10:00:00", "2026-12-28 10:00:00", false)]
+    fn equal_week_compares_the_iso_year_and_week(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] expected: bool,
+    ) -> Result<()> {
+        let (first, second) = (snapshot_at(first)?, snapshot_at(second)?);
+
+        assert_eq!(equal_week(&first, &second), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_weekly_keeps_one_snapshot_of_an_iso_week_across_new_year() -> Result<()> {
+        // Daily snapshots from 2026-12-20 to 2027-01-10; ISO week 2026-W53
+        // runs from Monday 2026-12-28 to Sunday 2027-01-03.
+        let start = parse_time("2026-12-20 10:00:00")?;
+        let snapshots = (0..22)
+            .map(|day| -> Result<_> {
+                let time = start.checked_add(Span::new().days(day))?;
+                let opts = &crate::SnapshotOptions::default().time(time);
+                Ok(SnapshotFile::from_options(opts)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let options = KeepOptions::default().keep_weekly(3);
+
+        let result = options.apply(snapshots, &parse_time("2027-01-10 12:00:00")?)?;
+
+        let kept: Vec<_> = result
+            .iter()
+            .filter(|snapshot| snapshot.keep)
+            .map(|snapshot| snapshot.snapshot.time.date().to_string())
+            .collect();
+        assert_eq!(kept, ["2027-01-10", "2027-01-03", "2026-12-27"]);
+        Ok(())
+    }
+
     #[test]
     fn keep_minutely_keeps_the_newest_snapshots_of_hourly_runs() -> Result<()> {
         let newest_first = [
@@ -859,7 +903,7 @@ mod tests {
 
     #[test]
     fn apply_empty_snapshots() -> Result<()> {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let options = KeepOptions::default().keep_last(10);
         let result = options.apply(vec![], &now)?;
         assert_eq!(result, []);
@@ -869,7 +913,7 @@ mod tests {
     #[rstest]
     #[case(KeepOptions::default())]
     fn test_apply_fails(#[case] options: KeepOptions, test_snapshots: Vec<SnapshotFile>) {
-        let now = Zoned::now();
+        let now = ZonedDateTime::now();
         let result = options.apply(test_snapshots, &now);
         assert!(result.is_err());
     }

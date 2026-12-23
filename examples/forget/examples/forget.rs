@@ -1,5 +1,5 @@
 //! `forget` example
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use rustic_backend::BackendOptions;
 use rustic_core::{
     Credentials, ForgetGroups, Grouped, KeepOptions, Repository, RepositoryOptions,
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let snaps = repo.get_all_snapshots()?;
     let grouped = Grouped::from_items(snaps, group_by);
     let forget_snaps =
-        ForgetGroups::from_grouped_snapshots_with_retention(grouped, &keep, &Zoned::now())?;
+        ForgetGroups::from_grouped_snapshots_with_retention(grouped, &keep, &ZonedDateTime::now())?;
     println!("{forget_snaps:?}");
     // to remove the snapshots-to-forget, uncomment this line:
     // repo.delete_snapshots(&forget_snaps.into_forget_ids())?

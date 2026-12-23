@@ -22,13 +22,13 @@ fn repo_and_snapshots() -> (Repository<IndexedIdsStatus>, Vec<SnapshotFile>) {
     let snapshot_timestamp = [
         Timestamp::from_second(1_752_483_600)
             .unwrap()
-            .to_zoned(TimeZone::UTC),
+            .to_zoned_datetime(TimeZone::UTC),
         Timestamp::from_second(1_752_483_700)
             .unwrap()
-            .to_zoned(TimeZone::UTC),
+            .to_zoned_datetime(TimeZone::UTC),
         Timestamp::from_second(1_752_483_800)
             .unwrap()
-            .to_zoned(TimeZone::UTC),
+            .to_zoned_datetime(TimeZone::UTC),
     ];
     let mut snapshot_files = Vec::new();
 

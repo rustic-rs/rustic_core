@@ -16,7 +16,7 @@ use derive_setters::Setters;
 use dunce::canonicalize;
 use gethostname::gethostname;
 use itertools::Itertools;
-use jiff::{Span, Unit, Zoned};
+use jiff::{Span, Unit, ZonedDateTime};
 use log::{info, warn};
 use path_dedot::ParseDot;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ pub struct SnapshotOptions {
     #[cfg_attr(feature = "clap", clap(long,value_parser = RusticTime::parse_system))]
     #[serde_as(as = "Option<RusticTime>")]
     #[cfg_attr(feature = "merge", merge(strategy = conflate::option::overwrite_none))]
-    pub time: Option<Zoned>,
+    pub time: Option<ZonedDateTime>,
 
     /// Mark snapshot as uneraseable
     #[cfg_attr(feature = "clap", clap(long, conflicts_with = "delete_after"))]
@@ -236,11 +236,11 @@ pub struct SnapshotSummary {
     ///
     /// This may differ from the snapshot `time`.
     #[serde_as(as = "RusticTime")]
-    pub backup_start: Zoned,
+    pub backup_start: ZonedDateTime,
 
     /// The time that the backup has been finished.
     #[serde_as(as = "RusticTime")]
-    pub backup_end: Zoned,
+    pub backup_end: ZonedDateTime,
 
     /// Total duration of the backup in seconds, i.e. the time between `backup_start` and `backup_end`
     pub backup_duration: f64,
@@ -283,8 +283,8 @@ impl Default for SnapshotSummary {
             data_added_trees: Default::default(),
             data_added_trees_packed: Default::default(),
             command: String::default(),
-            backup_start: Zoned::now(),
-            backup_end: Zoned::now(),
+            backup_start: ZonedDateTime::now(),
+            backup_end: ZonedDateTime::now(),
             backup_duration: Default::default(),
             total_duration: Default::default(),
             error_count: Default::default(),
@@ -302,8 +302,8 @@ impl SnapshotSummary {
     /// # Errors
     ///
     /// * If the time is not in the range of `Local::now()`
-    pub(crate) fn finalize(&mut self, snap_time: &Zoned) {
-        let end_time = Zoned::now();
+    pub(crate) fn finalize(&mut self, snap_time: &ZonedDateTime) {
+        let end_time = ZonedDateTime::now();
         self.backup_duration = end_time
             .since(&self.backup_start)
             .and_then(|span| span.total(Unit::Second))
@@ -327,7 +327,7 @@ pub enum DeleteOption {
     /// This snapshot should be never deleted (remove-protection).
     Never,
     /// Remove this snapshot after the given timestamp, but prevent removing it before.
-    After(Zoned),
+    After(ZonedDateTime),
 }
 
 impl DeleteOption {
@@ -353,7 +353,7 @@ impl_repofile!(SnapshotId, FileType::Snapshot, SnapshotFile);
 pub struct SnapshotFile {
     /// Timestamp of this snapshot
     #[serde_as(as = "RusticTime")]
-    pub time: Zoned,
+    pub time: ZonedDateTime,
 
     /// Program identifier and its version that have been used to create this snapshot.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -417,7 +417,7 @@ pub struct SnapshotFile {
 impl Default for SnapshotFile {
     fn default() -> Self {
         Self {
-            time: Zoned::now(),
+            time: ZonedDateTime::now(),
             program_version: {
                 let project_version =
                     option_env!("PROJECT_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
@@ -567,7 +567,7 @@ impl SnapshotFile {
                 .to_string()
         };
 
-        let time = opts.time.clone().unwrap_or_else(Zoned::now);
+        let time = opts.time.clone().unwrap_or_else(ZonedDateTime::now);
 
         let delete = match (opts.delete_never, opts.delete_after) {
             (true, _) => DeleteOption::Never,
@@ -977,7 +977,7 @@ impl SnapshotFile {
     ///
     /// * `now` - The current time
     #[must_use]
-    pub fn must_delete(&self, now: &Zoned) -> bool {
+    pub fn must_delete(&self, now: &ZonedDateTime) -> bool {
         matches!(&self.delete, DeleteOption::After(time) if time < now)
     }
 
@@ -987,7 +987,7 @@ impl SnapshotFile {
     ///
     /// * `now` - The current time
     #[must_use]
-    pub fn must_keep(&self, now: &Zoned) -> bool {
+    pub fn must_keep(&self, now: &ZonedDateTime) -> bool {
         match &self.delete {
             DeleteOption::Never => true,
             DeleteOption::After(time) if time >= now => true,
@@ -1319,7 +1319,7 @@ mod tests {
             MockBackend,
             decrypt::{DecryptBackend, DecryptWriteBackend},
         },
-        crypto::{CryptoKey, aespoly1305::Key},
+        crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         progress::NoProgress,
     };
     use anyhow::Result;
@@ -1391,60 +1391,52 @@ mod tests {
         ));
     }
 
-    fn fake_snapshot_file_with_id_time(
-        id_time_vec: Vec<(Id, Zoned)>,
-        key: &Key,
-    ) -> HashMap<Id, Bytes> {
-        let mut res = HashMap::new();
-        for (id, time) in id_time_vec {
-            let snapshot_file = SnapshotFile {
-                id: SnapshotId(id),
-                time,
-                ..Default::default()
-            };
-            let encrypted = Bytes::from(
-                key.encrypt_data(serde_json::to_string(&snapshot_file).unwrap().as_bytes())
-                    .unwrap(),
-            );
-            let _ = res.insert(id, encrypted);
-        }
-        res
+    /// Encrypts one snapshot file per time and names each by the hash of its stored bytes, as a
+    /// repository does.
+    fn fake_snapshot_files_with_time(times: Vec<ZonedDateTime>, key: &Key) -> Vec<(Id, Bytes)> {
+        times
+            .into_iter()
+            .map(|time| {
+                let snapshot_file = SnapshotFile {
+                    time,
+                    ..Default::default()
+                };
+                let encrypted = Bytes::from(
+                    key.encrypt_data(serde_json::to_string(&snapshot_file).unwrap().as_bytes())
+                        .unwrap(),
+                );
+                (hash(&encrypted), encrypted)
+            })
+            .collect()
     }
 
-    fn setup_mock_backend() -> (DecryptBackend<Key>, [Id; 3]) {
+    /// A backend holding three snapshot files, the last of them the latest, with their ids and
+    /// the ids' hex forms.
+    fn setup_mock_backend() -> (DecryptBackend<Key>, [Id; 3], [String; 3]) {
         let key = Key::new();
 
-        let id1 = Id::from_str("0011223344556677001122334455667700112233445566770000000000000001")
-            .unwrap();
-        let id2 = Id::from_str("0021223344556677001122334455667700112233445566770000000000000002")
-            .unwrap();
-        let id3 = Id::from_str("0031223344556677001122334455667700112233445566770000000000000003")
-            .unwrap();
-
-        let snapshot_files = fake_snapshot_file_with_id_time(
+        let snapshot_files = fake_snapshot_files_with_time(
             vec![
-                (
-                    id1,
-                    Timestamp::from_second(1_752_483_600)
-                        .unwrap()
-                        .to_zoned(TimeZone::UTC),
-                ),
-                (
-                    id2,
-                    Timestamp::from_second(1_752_483_700)
-                        .unwrap()
-                        .to_zoned(TimeZone::UTC),
-                ),
+                Timestamp::from_second(1_752_483_600)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
+                Timestamp::from_second(1_752_483_700)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
                 // this is the latest
-                (
-                    id3,
-                    Timestamp::from_second(1_752_483_800)
-                        .unwrap()
-                        .to_zoned(TimeZone::UTC),
-                ),
+                Timestamp::from_second(1_752_483_800)
+                    .unwrap()
+                    .to_zoned_datetime(TimeZone::UTC),
             ],
             &key,
         );
+        let ids = [
+            snapshot_files[0].0,
+            snapshot_files[1].0,
+            snapshot_files[2].0,
+        ];
+        let [id1, id2, id3] = ids;
+        let snapshot_files: HashMap<Id, Bytes> = snapshot_files.into_iter().collect();
         let mut back = MockBackend::new();
         let _ = back.expect_list_with_size().returning(move |_| {
             // unordered ids
@@ -1457,13 +1449,13 @@ mod tests {
         let mut be = DecryptBackend::new(Arc::new(back), key);
         be.set_zstd(None);
 
-        (be, [id1, id2, id3])
+        (be, ids, ids.map(|id| id.to_hex().to_string()))
     }
 
     #[rstest]
     fn test_snapshot_file_latest() {
         let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
+        let (be, [id1, id2, id3], _) = setup_mock_backend();
         let latest = SnapshotFile::latest(&be, |_sn| true, &p).unwrap();
         assert_eq!(latest.id, SnapshotId(id3));
 
@@ -1488,7 +1480,7 @@ mod tests {
     #[rstest]
     fn test_snapshot_file_from_str() {
         let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
+        let (be, [id1, id2, id3], [_, _, h3]) = setup_mock_backend();
 
         let latest = SnapshotFile::from_str(&be, "latest", |_sn| true, &p).unwrap();
         assert_eq!(latest.id, SnapshotId(id3));
@@ -1496,16 +1488,10 @@ mod tests {
         let latest_n0 = SnapshotFile::from_str(&be, "latest~0", |_sn| true, &p).unwrap();
         assert_eq!(latest_n0, latest);
 
-        let snap_id3 = SnapshotFile::from_str(
-            &be,
-            "0031223344556677001122334455667700112233445566770000000000000003",
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snap_id3 = SnapshotFile::from_str(&be, h3.as_str(), |_sn| true, &p).unwrap();
         assert_eq!(latest, snap_id3);
 
-        let snap_id3 = SnapshotFile::from_str(&be, "003", |_sn| true, &p).unwrap();
+        let snap_id3 = SnapshotFile::from_str(&be, &h3[..8], |_sn| true, &p).unwrap();
         assert_eq!(latest, snap_id3);
 
         let latest_n1 = SnapshotFile::from_str(&be, "latest~1", |_sn| true, &p).unwrap();
@@ -1535,35 +1521,19 @@ mod tests {
     #[rstest]
     fn test_snapshot_file_from_strs() {
         let p = Progress::new(NoProgress);
-        let (be, [id1, id2, id3]) = setup_mock_backend();
+        let (be, [id1, id2, id3], [h1, h2, h3]) = setup_mock_backend();
 
         // all kind of requests mixed
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[
-                "latest~2",
-                "002",
-                "0031223344556677001122334455667700112233445566770000000000000003",
-            ],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snaps =
+            SnapshotFile::from_strs(&be, &["latest~2", &h2[..8], h3.as_str()], |_sn| true, &p)
+                .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id1, id2, id3]);
 
         // all kind of requests mixed, with duplicates
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[
-                "0021223344556677001122334455667700112233445566770000000000000002",
-                "latest~1",
-                "001",
-            ],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snaps =
+            SnapshotFile::from_strs(&be, &[h2.as_str(), "latest~1", &h1[..8]], |_sn| true, &p)
+                .unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id2, id2, id1]);
 
@@ -1573,7 +1543,7 @@ mod tests {
         assert_eq!(ids, vec![id3, id2]);
 
         // not enough latest snapshots
-        let latest_n3 = SnapshotFile::from_strs(&be, &["003", "latest~3"], |_sn| true, &p);
+        let latest_n3 = SnapshotFile::from_strs(&be, &[&h3[..8], "latest~3"], |_sn| true, &p);
         let latest_n3_err = latest_n3.unwrap_err().to_string();
         let expected = "No snapshots found for latest~3.";
         assert!(
@@ -1582,27 +1552,14 @@ mod tests {
         );
 
         // only (parts of) ids
-        let snaps = SnapshotFile::from_strs(
-            &be,
-            &[
-                "0031223344556677001122334455667700112233445566770000000000000003",
-                "001",
-            ],
-            |_sn| true,
-            &p,
-        )
-        .unwrap();
+        let snaps = SnapshotFile::from_strs(&be, &[h3.as_str(), &h1[..8]], |_sn| true, &p).unwrap();
         let ids: Vec<_> = snaps.iter().map(|sn| *sn.id).collect();
         assert_eq!(ids, vec![id3, id1]);
 
         // only full ids
         let snaps = SnapshotFile::from_strs(
             &be,
-            &[
-                "0031223344556677001122334455667700112233445566770000000000000003",
-                "0011223344556677001122334455667700112233445566770000000000000001",
-                "0031223344556677001122334455667700112233445566770000000000000003",
-            ],
+            &[h3.as_str(), h1.as_str(), h3.as_str()],
             |_sn| true,
             &p,
         )
