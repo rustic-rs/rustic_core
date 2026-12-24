@@ -1,5 +1,6 @@
 //! `repair` index subcommand
 use derive_setters::Setters;
+use enumset::EnumSet;
 use log::{debug, info, warn};
 
 use std::collections::{HashMap, hash_map::Entry};
@@ -77,7 +78,7 @@ pub(crate) fn repair_index<S: Open>(
     let indexer = Indexer::new(be.clone()).into_shared();
     let p = repo.progress_counter("reading pack headers");
     p.set_length(checker.len());
-    for (id, mark, info) in checker.into_pack_checker_infos() {
+    for (id, info) in checker.packs {
         debug!("reading pack {id}...");
         match PackHeader::from_file(be, id, info.size_hint, info.size) {
             Err(err) => {
@@ -87,15 +88,18 @@ pub(crate) fn repair_index<S: Open>(
                 );
             }
             Ok(header) => {
-                let pack = IndexPack {
-                    blobs: header.into_blobs(),
-                    id,
-                    mark,
-                    ..Default::default()
-                };
-                if !dry_run {
-                    // write pack file to index - without the delete mark
-                    indexer.write().unwrap().add(pack)?;
+                let blobs = header.into_blobs();
+                for mark in info.relevant {
+                    let pack = IndexPack {
+                        blobs: blobs.clone(),
+                        id,
+                        mark,
+                        ..Default::default()
+                    };
+                    if !dry_run {
+                        // write pack file to index - without the delete mark
+                        indexer.write().unwrap().add(pack)?;
+                    }
                 }
             }
         }
@@ -107,14 +111,16 @@ pub(crate) fn repair_index<S: Open>(
     Ok(())
 }
 
+#[derive(Default)]
 struct PackCheckerInfo {
     to_read: bool,
     size: u32,
     size_hint: Option<u32>,
+    relevant: EnumSet<IndexMarkType>,
 }
 
 struct PackChecker {
-    packs: HashMap<(PackId, Option<IndexMarkType>), PackCheckerInfo>,
+    packs: HashMap<PackId, PackCheckerInfo>,
 }
 
 impl PackChecker {
@@ -136,11 +142,10 @@ impl PackChecker {
                 .into_iter()
                 .map(|(id, size)| {
                     (
-                        (id.into(), None),
+                        id.into(),
                         PackCheckerInfo {
-                            to_read: true,
                             size,
-                            size_hint: None,
+                            ..Default::default()
                         },
                     )
                 })
@@ -154,20 +159,16 @@ impl PackChecker {
         for p in indexfile.all_packs() {
             let index_size = p.pack_size();
             let id = p.id;
-            if self.packs.contains_key(&(id, Some(p.mark))) {
-                // we already
-                changed = true;
-                continue;
-            }
-            match self.packs.entry((id, None)) {
+            match self.packs.entry(id) {
                 Entry::Vacant(_) => {
-                    // this pack either does not exist => remove from index!
+                    // this pack does not exist => remove from index!
                     debug!("removing non-existing pack {id} from index");
                     changed = true;
                 }
                 Entry::Occupied(mut entry) => {
-                    let size = entry.get().size;
-                    entry.get_mut().to_read = false; // don't read this pack as unknown in index
+                    let info = entry.get_mut();
+                    let size = info.size;
+                    let mark = p.mark;
 
                     // pack exists; check size or read_all flag
                     if index_size != size {
@@ -178,17 +179,18 @@ impl PackChecker {
 
                     if index_size != size || read_all {
                         // pack exists, but sizes do not match or we want to read all pack files
-                        let size_hint = Some(PackHeaderRef::from_index_pack(&p).size());
-                        let info = PackCheckerInfo {
-                            to_read: true,
-                            size,
-                            size_hint,
-                        };
-                        _ = self.packs.insert((id, Some(p.mark)), info);
+                        info.size_hint = Some(PackHeaderRef::from_index_pack(&p).size());
+                        info.to_read = true;
+                        changed = true;
+                    } else if info.relevant.contains(mark) {
+                        // this mark type has been already processed => remove this entry
                         changed = true;
                     } else {
+                        // keep this pack as-is in the index
                         new_index.add(p);
                     }
+                    // mark pack as relevant in current index
+                    _ = info.relevant.insert(mark);
                 }
             }
         }
@@ -196,24 +198,24 @@ impl PackChecker {
     }
 
     fn finalize(&mut self) {
+        self.packs.iter_mut().for_each(|(id, info)| {
+            if info.relevant.is_empty() {
+                info!("pack {id} is missing in index, will read header");
+                // packs which are not contained in the index are missing and must be read
+                info.to_read = true;
+                _ = info.relevant.insert(IndexMarkType::Recover);
+            }
+        });
         // only keep packs which must be read
         self.packs.retain(|_, info| info.to_read);
     }
 
     fn packs_to_read(&self) -> impl ExactSizeIterator<Item = PackId> + Clone {
-        self.packs.keys().map(|key| key.0)
+        self.packs.keys().copied()
     }
 
     fn len(&self) -> usize {
         self.packs.len()
-    }
-
-    fn into_pack_checker_infos(
-        self,
-    ) -> impl Iterator<Item = (PackId, IndexMarkType, PackCheckerInfo)> {
-        self.packs
-            .into_iter()
-            .map(|(key, val)| (key.0, key.1.unwrap_or(IndexMarkType::Recover), val))
     }
 }
 
@@ -237,23 +239,19 @@ pub(crate) fn index_checked_from_collector<S: Open>(
 
     p.set_length(checker.len());
 
-    let index_packs: Vec<_> = checker
-        .into_pack_checker_infos()
-        .map(|(id, mark, info)| {
-            debug!("reading pack {id}...");
-            let pack = IndexPack {
-                id,
-                mark,
-                blobs: PackHeader::from_file(be, id, info.size_hint, info.size)?.into_blobs(),
-                ..Default::default()
-            };
-            p.inc(1);
-            Ok(pack)
-        })
-        .collect::<RusticResult<_>>()?;
+    for (id, info) in checker.packs {
+        debug!("reading pack {id}...");
+        let blobs = PackHeader::from_file(be, id, info.size_hint, info.size)?.into_blobs();
+        collector.extend(info.relevant.iter().map(|mark| IndexPack {
+            id,
+            blobs: blobs.clone(),
+            mark,
+            ..Default::default()
+        }));
+        p.inc(1);
+    }
     p.finish();
 
-    collector.extend(index_packs);
     Ok(GlobalIndex::new_from_index(collector.into_index()))
 }
 
@@ -331,20 +329,20 @@ mod tests {
         }
 
         let (repaired, changed) = checker.check_index(index_file, false);
-
         assert!(changed);
         assert!(repaired.is_empty());
+
         checker.finalize();
-        let rebuilt: HashMap<_, _> = checker
-            .into_pack_checker_infos()
-            .map(|(id, mark, info)| (id, (mark, info.size, info.size_hint)))
-            .collect();
-        assert_eq!(rebuilt.len(), packs.len());
+        assert_eq!(checker.packs.len(), packs.len());
         for pack in packs {
-            let (mark, size, size_hint) = rebuilt.get(&pack.id).unwrap();
-            assert_eq!(*mark, pack.mark);
-            assert_eq!(*size, 11);
-            assert!(size_hint.is_some());
+            let info = checker.packs.get(&pack.id).unwrap();
+            assert!(
+                info.relevant
+                    .symmetric_difference(EnumSet::only(pack.mark))
+                    .is_empty()
+            );
+            assert_eq!(info.size, 11);
+            assert!(info.size_hint.is_some());
         }
     }
 
@@ -357,17 +355,18 @@ mod tests {
         let mut checker = PackChecker::from_iter([(unindexed.id, 10)]);
 
         let (repaired, changed) = checker.check_index(IndexFile::default(), false);
-
         assert!(!changed);
         assert!(repaired.is_empty());
+
         checker.finalize();
-        let rebuilt: Vec<_> = checker
-            .into_pack_checker_infos()
-            .map(|(id, mark, info)| (id, mark, info.size, info.size_hint))
-            .collect();
-        assert_eq!(
-            rebuilt,
-            vec![(unindexed.id, IndexMarkType::Recover, 10, None)]
+        assert_eq!(checker.packs.len(), 1);
+        let info = checker.packs.get(&unindexed.id).unwrap();
+        assert!(
+            info.relevant
+                .symmetric_difference(EnumSet::only(IndexMarkType::Recover))
+                .is_empty()
         );
+        assert_eq!(info.size, 10);
+        assert!(info.size_hint.is_none());
     }
 }

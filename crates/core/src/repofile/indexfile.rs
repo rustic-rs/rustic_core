@@ -2,6 +2,7 @@ use crate::{blob::BlobLocation, repofile::RusticTime};
 use std::{cmp::Ordering, num::NonZeroU32};
 
 use displaydoc::Display;
+use enumset::EnumSetType;
 use jiff::Timestamp;
 use serde_derive::{Deserialize, Serialize};
 use serde_with::{serde_as, skip_serializing_none};
@@ -86,7 +87,7 @@ impl IndexFile {
     }
 }
 
-#[derive(Clone, Copy, Debug, Display, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Display, Default, PartialOrd, Ord, Hash, EnumSetType)]
 /// The possible marks set on a pack file in the index
 /// Note: The ordering here is important for prune to work safely in edge cases!
 pub enum IndexMarkType {
