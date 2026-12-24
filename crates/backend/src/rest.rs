@@ -29,6 +29,19 @@ pub(super) mod constants {
     pub(super) const DEFAULT_RETRY: usize = 5;
 }
 
+/// Whether a server would answer `status` again, so a retry cannot change it: the
+/// statuses restic's REST backend calls permanent (`IsPermanentError`).
+fn is_permanent(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::NOT_FOUND
+            | StatusCode::RANGE_NOT_SATISFIABLE
+            | StatusCode::INSUFFICIENT_STORAGE
+    )
+}
+
 fn construct_backoff_error(err: reqwest::Error) -> Box<RusticError> {
     RusticError::with_source(
         ErrorKind::Backend,
@@ -63,9 +76,13 @@ impl RestBackend {
     ///
     /// ## Permanent/non-permanent errors
     ///
-    /// -  `client_error` are considered permanent
-    /// -  `507 Insufficient Storage` is considered permanent, as the server is full
-    /// - others are not, and are subject to retry
+    /// - the answers restic's REST backend calls permanent are: `401 Unauthorized`,
+    ///   `403 Forbidden`, `404 Not Found`, `416 Range Not Satisfiable` and
+    ///   `507 Insufficient Storage`, as the server would answer them again
+    /// - others are not, and are subject to retry: a request that got no answer, a server
+    ///   error, and every other client error, such as a proxy's `408 Request Timeout` or
+    ///   `429 Too Many Requests`, which a later attempt outlasts. A `Retry-After` is not
+    ///   read, as restic does not read it; the backoff decides the wait.
     ///
     /// ## Returns
     ///
@@ -76,13 +93,7 @@ impl RestBackend {
         F: FnMut() -> Result<T, reqwest::Error>,
     {
         op.retry(self.backoff)
-            .when(|err| {
-                // retry without a status; do not retry if `is_client_error` or if the server is full
-                err.status().is_none_or(|status_code| {
-                    !status_code.is_client_error()
-                        && status_code != StatusCode::INSUFFICIENT_STORAGE
-                })
-            })
+            .when(|err| err.status().is_none_or(|status| !is_permanent(status)))
             .notify(|err, duration| warn!("Error {err} at {duration:?}, retrying"))
             .call()
     }
@@ -234,20 +245,15 @@ impl ReadBackend for RestBackend {
         self.retry_notify(|| {
             runtime().block_on(async {
                 if tpe == FileType::Config {
-                    return Ok(
-                        if self
-                            .client
-                            .head(url.clone())
-                            .send()
-                            .await?
-                            .status()
-                            .is_success()
-                        {
-                            vec![(Id::default(), 0)]
-                        } else {
-                            Vec::new()
-                        },
-                    );
+                    // only a `404` says there is no config: any other failure, such as a
+                    // refused credential or a proxy's rate limit, is an error, retried as
+                    // every other request is
+                    let response = self.client.head(url.clone()).send().await?;
+                    if response.status() == StatusCode::NOT_FOUND {
+                        return Ok(Vec::new());
+                    }
+                    _ = response.error_for_status()?;
+                    return Ok(vec![(Id::default(), 0)]);
                 }
 
                 let list = self
@@ -591,5 +597,130 @@ mod tests {
         assert!(result.is_err());
         // without `connect-timeout`, this waits for the system's connect timeout
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Serves the `answers` in turn, one per connection, the last one again once they
+    /// run out, and sends each request's line, as `METHOD /path`, to the returned channel.
+    fn serve_in_turn(answers: Vec<&'static str>) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (requests, received) = mpsc::channel();
+        let _server = thread::spawn(move || {
+            for (served, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request_line = String::new();
+                _ = reader.read_line(&mut request_line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    _ = reader.read_line(&mut line).unwrap();
+                    let line = line.trim_end().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix("content-length: ") {
+                        length = value.parse().unwrap();
+                    }
+                }
+                _ = std::io::copy(&mut reader.by_ref().take(length), &mut std::io::sink()).unwrap();
+                let mut parts = request_line.split_whitespace();
+                let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
+                requests.send(format!("{method} {path}")).unwrap();
+                let answer = answers[served.min(answers.len() - 1)];
+                let response =
+                    format!("HTTP/1.1 {answer}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        (addr, received)
+    }
+
+    /// A write a server answers once with `refusal`, then accepts.
+    fn write_refused_once(refusal: &'static str) -> (RusticResult<()>, Vec<String>) {
+        let (addr, received) = serve_in_turn(vec![refusal, "200 OK"]);
+        let options = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        let result = backend.write_bytes(
+            FileType::Pack,
+            &Id::default(),
+            false,
+            BytesList::from(vec![1u8; 1024]),
+        );
+        (result, received.try_iter().collect())
+    }
+
+    // A proxy's rate limit, without and with `Retry-After`, and its request timeout are
+    // answers a later attempt outlasts, as restic retries them.
+    #[test]
+    fn write_answered_429_once_is_retried() {
+        let (result, requests) = write_refused_once("429 Too Many Requests");
+        assert!(result.is_ok(), "{result:?}, requests {requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    #[test]
+    fn write_answered_429_with_retry_after_once_is_retried() {
+        let (result, requests) = write_refused_once("429 Too Many Requests\r\nretry-after: 1");
+        assert!(result.is_ok(), "{result:?}, requests {requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    #[test]
+    fn write_answered_408_once_is_retried() {
+        let (result, requests) = write_refused_once("408 Request Timeout");
+        assert!(result.is_ok(), "{result:?}, requests {requests:?}");
+        assert_eq!(requests.len(), 2, "{requests:?}");
+    }
+
+    // A rate limit on the config check is no missing config.
+    #[test]
+    fn config_check_answered_429_once_finds_the_config() {
+        let (addr, received) = serve_in_turn(vec!["429 Too Many Requests", "200 OK"]);
+        let options = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        let listed = backend.list_with_size(FileType::Config);
+        let requests: Vec<_> = received.try_iter().collect();
+        assert!(
+            matches!(&listed, Ok(config) if config.len() == 1),
+            "{listed:?}, requests {requests:?}"
+        );
+    }
+
+    // Only a `404` says there is no config; a refused credential is no missing config, and
+    // is not retried.
+    #[test]
+    fn config_check_reads_only_404_as_no_config() {
+        let (addr, received) = serve_in_turn(vec!["404 Not Found"]);
+        let options = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        assert_eq!(
+            backend.list_with_size(FileType::Config).unwrap(),
+            Vec::new()
+        );
+        assert_eq!(received.try_iter().count(), 1, "a 404 is not retried");
+
+        let (addr, received) = serve_in_turn(vec!["403 Forbidden"]);
+        let options = BTreeMap::from([("retry".to_string(), "2".to_string())]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        let listed = backend.list_with_size(FileType::Config);
+        assert!(listed.is_err(), "{listed:?}");
+        assert_eq!(received.try_iter().count(), 1, "a 403 is not retried");
+    }
+
+    #[test]
+    fn permanent_answers_are_restics() {
+        for status in [401, 403, 404, 416, 507] {
+            assert!(
+                is_permanent(StatusCode::from_u16(status).unwrap()),
+                "{status}"
+            );
+        }
+        for status in [400, 408, 409, 429, 500, 502, 503, 504] {
+            assert!(
+                !is_permanent(StatusCode::from_u16(status).unwrap()),
+                "{status}"
+            );
+        }
     }
 }
