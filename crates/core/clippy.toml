@@ -1,0 +1,33 @@
+# rustic_core starts threads only through `thread_setup`, which runs the
+# application's setup on each (`set_thread_setup_hook`). These are the
+# other ways std, rayon and pariter start them.
+disallowed-methods = [
+    { path = "std::thread::spawn", reason = "use `thread_setup::spawn`" },
+    { path = "std::thread::Scope::spawn", reason = "use `thread_setup::spawn_scoped`" },
+    { path = "std::thread::Builder::spawn", reason = "use `thread_setup::spawn`" },
+    { path = "std::thread::Builder::spawn_scoped", reason = "use `thread_setup::spawn_scoped`" },
+    { path = "std::thread::Builder::spawn_unchecked", reason = "use `thread_setup::spawn`" },
+    { path = "pariter::ReadaheadBuilder::with", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::ReadaheadBuilder::with_scoped", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::ParallelMapBuilder::with", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::ParallelMapBuilder::with_scoped", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::ParallelFilterBuilder::with", reason = "add a set-up stage to `SetUpIteratorExt`" },
+    { path = "pariter::ParallelFilterBuilder::with_scoped", reason = "add a set-up stage to `SetUpIteratorExt`" },
+    { path = "pariter::IteratorExt::readahead", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::readahead_scoped", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::readahead_custom", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::readahead_scoped_custom", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::readahead_profiled", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::readahead_scoped_profiled", reason = "use `SetUpIteratorExt::readahead_set_up`" },
+    { path = "pariter::IteratorExt::parallel_map", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::IteratorExt::parallel_map_custom", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::IteratorExt::parallel_map_scoped", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::IteratorExt::parallel_map_scoped_custom", reason = "use `SetUpIteratorExt::parallel_map_set_up`" },
+    { path = "pariter::IteratorExt::parallel_filter", reason = "add a set-up stage to `SetUpIteratorExt`" },
+    { path = "pariter::IteratorExt::parallel_filter_custom", reason = "add a set-up stage to `SetUpIteratorExt`" },
+    { path = "pariter::IteratorExt::parallel_filter_scoped", reason = "add a set-up stage to `SetUpIteratorExt`" },
+    { path = "pariter::IteratorExt::parallel_filter_scoped_custom", reason = "add a set-up stage to `SetUpIteratorExt`" },
+]
+disallowed-types = [
+    { path = "rayon::ThreadPoolBuilder", reason = "use `thread_setup::pool_builder`" },
+]

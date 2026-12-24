@@ -9,7 +9,6 @@ use std::thread::scope;
 
 use jiff::ZonedDateTime;
 use log::warn;
-use pariter::IteratorExt;
 
 use crate::{
     Progress,
@@ -25,6 +24,7 @@ use crate::{
         indexer::{Indexer, SharedIndexer},
     },
     repofile::{configfile::ConfigFile, snapshotfile::SnapshotFile},
+    thread_setup::{SetUpIteratorExt, spawn_scoped, thread_setup},
 };
 
 /// Report a source-file error, count it, and continue the backup.
@@ -146,10 +146,11 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         <R as ReadSource>::Iter: Send,
     {
         let error_count = AtomicU64::new(0);
+        let setup = thread_setup();
 
         scope(|s| -> RusticResult<_> {
             // determine backup size in parallel to running backup
-            let src_size_handle = s.spawn(|| {
+            let src_size_handle = spawn_scoped(s, setup.clone(), || {
                 if !no_scan && !p.is_hidden() {
                     match src.size() {
                         Ok(Some(size)) => p.set_length(size),
@@ -201,8 +202,10 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
                 },
             )
             // archive files in parallel
-            .parallel_map_scoped(s, |item| self.file_archiver.process(item, p))
-            .readahead_scoped(s)
+            .parallel_map_set_up(s, setup.as_ref(), |item| {
+                self.file_archiver.process(item, p)
+            })
+            .readahead_set_up(s, setup.as_ref())
             .filter_map(|item| match item {
                 Ok(item) => Some(item),
                 Err(err) => {
