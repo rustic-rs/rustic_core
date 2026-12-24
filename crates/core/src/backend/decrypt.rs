@@ -684,7 +684,21 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         offset: u32,
         length: u32,
     ) -> RusticResult<Bytes> {
-        self.be.read_partial(tpe, id, cacheable, offset, length)
+        let data = self.be.read_partial(tpe, id, cacheable, offset, length)?;
+        // An HTTP server answers a range reaching past the end of a file with the bytes it has.
+        // What reads a blob or a header slices by the length asked for, so any other is an error.
+        if data.len() != length as usize {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "Failed to read the exact length `{length}` of the {tpe} file `{id}` at offset {offset}, got {actual} bytes. The file may be truncated.",
+            )
+            .attach_context("length", length.to_string())
+            .attach_context("tpe", tpe.to_string())
+            .attach_context("id", id.to_string())
+            .attach_context("offset", offset.to_string())
+            .attach_context("actual", data.len().to_string()));
+        }
+        Ok(data)
     }
 
     fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
