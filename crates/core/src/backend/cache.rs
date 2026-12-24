@@ -2,14 +2,17 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
+    thread::sleep,
+    time::Duration,
 };
 
 use bytes::Bytes;
 use dirs::cache_dir;
 use lockable::LockPool;
 use log::{trace, warn};
+use tempfile::{NamedTempFile, PersistError};
 use walkdir::WalkDir;
 
 use crate::{
@@ -603,7 +606,7 @@ impl Cache {
 
         // rename temporary file to real file
         let filename = self.path(tpe, id);
-        _ = file.persist(&filename).map_err(|err| {
+        persist_replacing(file, &filename).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to move `{path_tmp}` to `{path}`",
@@ -645,6 +648,32 @@ impl Cache {
     }
 }
 
+const REPLACE_RETRY_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+fn persist_replacing(mut file: NamedTempFile, target: &Path) -> Result<(), PersistError> {
+    for delay in REPLACE_RETRY_DELAYS_MS {
+        match file.persist(target) {
+            Err(err) if is_concurrent_replace(&err.error) => {
+                file = err.file;
+                sleep(Duration::from_millis(delay));
+            }
+            result => return result.map(drop),
+        }
+    }
+    file.persist(target).map(drop)
+}
+
+fn is_concurrent_replace(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    cfg!(windows)
+        && matches!(
+            err.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,15 +691,19 @@ mod tests {
         let content: Vec<u8> = (0..1024 * 1024u32).map(|n| (n % 251) as u8).collect();
 
         for _ in 0..10 {
-            let succeeded = std::thread::scope(|scope| {
+            let failures = std::thread::scope(|scope| {
                 let writers = [(); 8].map(|()| {
                     scope.spawn(|| {
                         cache.write_bytes(FileType::Pack, &id, &BytesList::from(content.clone()))
                     })
                 });
-                writers.map(|writer| writer.join().is_ok_and(|written| written.is_ok()))
+                writers
+                    .into_iter()
+                    .filter_map(|writer| writer.join().unwrap().err())
+                    .map(|err| err.display_log())
+                    .collect::<Vec<_>>()
             });
-            assert_eq!(succeeded, [true; 8]);
+            assert!(failures.is_empty(), "{failures:#?}");
             assert_eq!(fs::read(cache.path(FileType::Pack, &id))?, content);
         }
 
