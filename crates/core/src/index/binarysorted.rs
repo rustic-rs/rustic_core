@@ -58,6 +58,7 @@ impl EntriesVariants {
     }
 
     fn sort_by_id(&mut self) {
+        // TODO Concurrency: Not covered locally.  Depends on caller or global pool.
         match self {
             Self::None => {}
             Self::Ids(ids) => ids.par_sort_unstable(),
@@ -252,6 +253,7 @@ impl IntoIterator for Index {
 
     // Turns Collector into an iterator yielding PackIndex by sorting the entries by pack.
     fn into_iter(mut self) -> Self::IntoIter {
+        // TODO Concurrency: Not covered locally.  Depends on caller or global pool.
         for tc in self.0.values_mut() {
             if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
                 entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
