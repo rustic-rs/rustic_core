@@ -310,6 +310,23 @@ impl OpenDALBackend {
     }
 }
 
+/// One entry of a listing: `None` where it is not there, and the error
+/// otherwise, so a listing that could not be read whole, such as a refused
+/// or failed page, fails rather than coming back short
+/// (rustic-rs/rustic_core#682).
+fn listed(entry: opendal::Result<Entry>, tpe: FileType) -> Option<RusticResult<Entry>> {
+    match entry {
+        Ok(entry) => Some(Ok(entry)),
+        Err(err) if err.kind() == opendal::ErrorKind::NotFound => None,
+        Err(err) => Some(Err(RusticError::with_source(
+            ErrorKind::Backend,
+            "Listing `{type}` failed.",
+            err,
+        )
+        .attach_context("type", tpe.to_string()))),
+    }
+}
+
 impl ReadBackend for OpenDALBackend {
     /// Returns the location of the backend.
     ///
@@ -351,18 +368,19 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        Ok(lister
+        lister
             .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
+                let entry = match listed(r, tpe)? {
+                    Ok(entry) => entry,
+                    Err(err) => return Some(Err(err)),
+                };
                 let metadata = entry.metadata();
                 if !metadata.is_file() {
                     return None;
                 }
-                Id::parse_some(entry.name(), tpe)
+                Id::parse_some(entry.name(), tpe).map(Ok)
             })
-            .collect())
+            .collect()
     }
 
     /// Lists all files with their size of the given type.
@@ -407,11 +425,12 @@ impl ReadBackend for OpenDALBackend {
                 RusticError::with_source(ErrorKind::Backend, "Listing failed for `{type}`", err)
                     .attach_context("type", tpe.to_string())
             })?;
-        let entries = lister
+        lister
             .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
+                let entry = match listed(r, tpe)? {
+                    Ok(entry) => entry,
+                    Err(err) => return Some(Err(err)),
+                };
                 let metadata = entry.metadata();
                 if !metadata.is_file() {
                     return None;
@@ -419,10 +438,9 @@ impl ReadBackend for OpenDALBackend {
                 let name = entry.name();
                 let id = Id::parse_some(name, tpe)?;
                 let length = length(metadata, name, tpe)?;
-                Some((id, length))
+                Some(Ok((id, length)))
             })
-            .collect();
-        Ok(entries)
+            .collect()
     }
 
     fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
@@ -655,6 +673,23 @@ mod tests {
         #[case] expected: bool,
     ) {
         assert_eq!(config_exists(result).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_listing_entry_error_fails_unless_not_found() {
+        let not_found = listed(
+            Err(opendal::Error::new(opendal::ErrorKind::NotFound, "gone")),
+            FileType::Snapshot,
+        );
+        let refused = listed(
+            Err(opendal::Error::new(
+                opendal::ErrorKind::PermissionDenied,
+                "AccessDenied",
+            )),
+            FileType::Snapshot,
+        );
+        assert!(not_found.is_none());
+        assert!(refused.is_some_and(|entry| entry.is_err()));
     }
 
     #[test]
