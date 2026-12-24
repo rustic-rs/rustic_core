@@ -100,7 +100,22 @@ fn tls_client_cert_needs_rustls(option: &str) -> Box<RusticError> {
     .attach_context("option", option)
 }
 
+/// Builds the HTTP client a backend uses from its `options`.
 pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client> {
+    build_client(reqwest_client_builder(options)?)
+}
+
+/// Builds `builder`'s client.
+pub(crate) fn build_client(builder: ClientBuilder) -> RusticResult<Client> {
+    builder.build().map_err(|err| {
+        RusticError::with_source(ErrorKind::Backend, "Failed to build HTTP client", err)
+    })
+}
+
+/// Configures the HTTP client a backend uses from its `options`.
+pub(crate) fn reqwest_client_builder(
+    options: &BTreeMap<String, String>,
+) -> RusticResult<ClientBuilder> {
     let mut headers = HeaderMap::new();
     _ = headers.insert("User-Agent", HeaderValue::from_static("rustic"));
 
@@ -208,9 +223,5 @@ pub fn reqwest_client(options: &BTreeMap<String, String>) -> RusticResult<Client
         }
     }
 
-    let client = client_builder.timeout(timeout).build().map_err(|err| {
-        RusticError::with_source(ErrorKind::Backend, "Failed to build HTTP client", err)
-    })?;
-
-    Ok(client)
+    Ok(client_builder.timeout(timeout))
 }
