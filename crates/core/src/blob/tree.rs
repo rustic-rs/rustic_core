@@ -906,8 +906,8 @@ pub(crate) fn merge_trees(
                 // Add node to nodes list
                 nodes.push(node);
                 // next node has other name; merge present nodes
-                tree.add(merge_nodes(be, index, nodes, cmp, save, summary)?);
-                nodes = Vec::new();
+                let nodes_take = mem::take(&mut nodes);
+                tree.add(merge_nodes(be, index, nodes_take, cmp, save, summary)?);
                 // use this node as new node
                 (node, num) = (new_node, new_num);
             }
