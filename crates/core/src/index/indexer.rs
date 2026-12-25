@@ -8,7 +8,7 @@ use log::warn;
 
 use crate::{
     backend::decrypt::DecryptWriteBackend,
-    blob::BlobId,
+    blob::{BlobId, BlobType, BlobTypeMap},
     error::RusticResult,
     repofile::indexfile::{IndexFile, IndexPack},
 };
@@ -38,8 +38,9 @@ where
     count: usize,
     /// The time the indexer was created.
     created: SystemTime,
-    /// The set of indexed blob ids.
-    indexed: Option<BTreeSet<BlobId>>,
+    /// The ids of the indexed blobs of each type: a data and a tree blob with
+    /// one id are two blobs.
+    indexed: Option<BlobTypeMap<BTreeSet<BlobId>>>,
 }
 
 impl<BE: DecryptWriteBackend> Indexer<BE> {
@@ -58,7 +59,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
             file: IndexFile::default(),
             count: 0,
             created: SystemTime::now(),
-            indexed: Some(BTreeSet::new()),
+            indexed: Some(BlobTypeMap::default()),
         }
     }
 
@@ -132,7 +133,7 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
 
         if let Some(indexed) = &mut self.indexed {
             for blob in &pack.blobs {
-                _ = indexed.insert(blob.id);
+                _ = indexed[blob.tpe].insert(blob.id);
             }
         }
 
@@ -150,14 +151,15 @@ impl<BE: DecryptWriteBackend> Indexer<BE> {
         Ok(())
     }
 
-    /// Returns whether the given id is indexed.
+    /// Returns whether the blob of the given type and id is indexed.
     ///
     /// # Arguments
     ///
+    /// * `tpe` - The blob type to check.
     /// * `id` - The id to check.
-    pub fn has(&self, id: &BlobId) -> bool {
+    pub fn has(&self, tpe: BlobType, id: &BlobId) -> bool {
         self.indexed
             .as_ref()
-            .is_some_and(|indexed| indexed.contains(id))
+            .is_some_and(|indexed| indexed[tpe].contains(id))
     }
 }

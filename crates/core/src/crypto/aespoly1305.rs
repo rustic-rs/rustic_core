@@ -1,6 +1,6 @@
 use aes256ctr_poly1305aes::{
-    Aes256CtrPoly1305Aes,
-    aead::{self, Aead, AeadInPlace},
+    Aes256CtrPoly1305Aes, KeyInit,
+    aead::{self, Aead, AeadInOut},
 };
 use rand::{Rng, rng};
 
@@ -41,7 +41,7 @@ impl Key {
     /// * `key` - The slice to create the [`Key`] from.
     #[must_use]
     pub fn from_slice(key: &[u8]) -> Self {
-        Self(*AeadKey::from_slice(key))
+        Self(AeadKey::try_from(key).unwrap())
     }
 
     /// Create a new [`Key`] from the AES key and numbers `k` and `r` for `Poly1305AES`.
@@ -93,9 +93,9 @@ impl CryptoKey for Key {
             ));
         }
 
-        let nonce = Nonce::from_slice(&data[0..16]);
+        let nonce = Nonce::try_from(&data[0..16]).unwrap();
         Aes256CtrPoly1305Aes::new(&self.0)
-            .decrypt(nonce, &data[16..])
+            .decrypt(&nonce, &data[16..])
             .map_err(|err| {
                 RusticError::with_source(
                     ErrorKind::Cryptography,
@@ -124,7 +124,7 @@ impl CryptoKey for Key {
         res.extend_from_slice(&nonce);
         res.extend_from_slice(data);
         let tag = Aes256CtrPoly1305Aes::new(&self.0)
-            .encrypt_in_place_detached(&nonce, &[], &mut res[16..])
+            .encrypt_inout_detached(&nonce, &[], (&mut res[16..]).into())
             .map_err(|err| {
                 RusticError::with_source(ErrorKind::Cryptography, "Data encryption failed.", err)
                     .attach_context("nonce", format!("{nonce:?}"))

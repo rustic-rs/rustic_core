@@ -283,6 +283,20 @@ impl ReadSource for LocalSource {
     }
 }
 
+/// The name of a listed entry's type, as the `file_type` context of an error
+/// mapping the entry: `dir`, `file`, `symlink` or `other`.
+fn listed_file_type(file_type: std::fs::FileType) -> &'static str {
+    if file_type.is_dir() {
+        "dir"
+    } else if file_type.is_file() {
+        "file"
+    } else if file_type.is_symlink() {
+        "symlink"
+    } else {
+        "other"
+    }
+}
+
 fn ignore_error_path(err: &ignore::Error) -> Option<String> {
     match err {
         ignore::Error::WithPath { path, .. } => Some(path.display().to_string()),
@@ -336,14 +350,60 @@ impl Iterator for LocalSourceWalker {
                 }
             })?;
             let path = entry.path().display().to_string();
+            // The type its parent's listing gave, which outlives an entry
+            // removed before its metadata was read.
+            let file_type = entry.file_type();
             self.save_opts.map_entry(entry).map_err(|err| {
-                RusticError::with_source(
+                let mut err = RusticError::with_source(
                     ErrorKind::InputOutput,
                     "Failed to map directory entry `{path}` to a backup source entry.",
                     err,
                 )
-                .attach_context("path", path)
+                .attach_context("path", path);
+                if let Some(file_type) = file_type {
+                    err = err.attach_context("file_type", listed_file_type(file_type));
+                }
+                err
             })
         })
+    }
+}
+
+// On Windows a listing carries each entry's metadata, so an entry removed after
+// its listing still maps, and there is no error to name its type.
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_entry_removed_after_its_listing_names_its_listed_type() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), b"a").unwrap();
+        let folder = dir.path().join("b");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("inside"), b"inside").unwrap();
+        let source = LocalSource::new(
+            LocalSourceSaveOptions::default(),
+            &Excludes::default(),
+            &LocalSourceFilterOptions::default(),
+            &[dir.path()],
+        )
+        .unwrap();
+        let mut errors = Vec::new();
+        for entry in source.entries() {
+            match entry {
+                // The walk sorts, so it lists `b` with `a` and maps it next.
+                Ok(entry) if entry.path.ends_with("a") => std::fs::remove_dir_all(&folder).unwrap(),
+                Ok(_) => {}
+                Err(err) => errors.push(err),
+            }
+        }
+        // The first error is the mapping's; the walk then fails to enter `b`.
+        let mapping = errors.first().expect("the removed folder fails to map");
+        assert_eq!(
+            mapping.context_value("file_type"),
+            Some("dir"),
+            "{errors:?}"
+        );
     }
 }

@@ -16,6 +16,29 @@ use rustic_core::{
     RusticResult, WriteBackend,
 };
 
+/// One entry of a folder's listing: `None` where it is not there, as a
+/// missing folder or a file removed since the folder was read, and the
+/// error otherwise, so a listing that could not be read whole fails rather
+/// than coming back short (rustic-rs/rustic_core#682).
+fn listed<T>(entry: Result<T, walkdir::Error>, tpe: FileType) -> Option<RusticResult<T>> {
+    match entry {
+        Ok(entry) => Some(Ok(entry)),
+        Err(err)
+            if err
+                .io_error()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            None
+        }
+        Err(err) => Some(Err(RusticError::with_source(
+            ErrorKind::Backend,
+            "Listing `{type}` failed.",
+            err,
+        )
+        .attach_context("type", tpe.to_string()))),
+    }
+}
+
 /// A local backend.
 #[derive(Clone, Debug)]
 pub struct LocalBackend {
@@ -222,24 +245,20 @@ impl ReadBackend for LocalBackend {
             });
         }
 
-        let walker = WalkDir::new(self.path.join(tpe.dirname()))
+        WalkDir::new(self.path.join(tpe.dirname()))
             .into_iter()
-            .inspect(|r| {
-                if let Err(err) = r {
-                    error!("Error while listing files: {err:?}");
-                }
-            })
             .filter_map(|r| {
-                let entry = r
-                    .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                    .ok()?;
+                let entry = match listed(r, tpe)? {
+                    Ok(entry) => entry,
+                    Err(err) => return Some(Err(err)),
+                };
                 if !entry.file_type().is_file() {
                     return None;
                 }
                 let name = entry.file_name().to_string_lossy();
-                Id::parse_some(&name, tpe)
-            });
-        Ok(walker.collect())
+                Id::parse_some(&name, tpe).map(Ok)
+            })
+            .collect()
     }
 
     /// Lists all files with their size of the given type.
@@ -250,9 +269,8 @@ impl ReadBackend for LocalBackend {
     ///
     /// # Errors
     ///
-    /// * If the metadata of the file could not be queried.
-    /// * If the length of the file could not be converted to u32.
-    /// * If the metadata of the file could not be queried.
+    /// * If the folder could not be listed, or the metadata of a file could
+    ///   not be queried, unless it is not there.
     fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
         fn length<E: Debug>(
             meta: Result<Metadata, E>,
@@ -283,21 +301,27 @@ impl ReadBackend for LocalBackend {
             return Ok(Vec::new());
         }
 
-        let walker = WalkDir::new(path).into_iter().filter_map(|r| {
-            let entry = r
-                .inspect_err(|err| error!("error listing {tpe}: {err}"))
-                .ok()?;
-            if !entry.file_type().is_file() {
-                return None;
-            }
-            let name = entry.file_name().to_string_lossy();
-            let id = Id::parse_some(&name, tpe)?;
-            let length = length(entry.metadata(), &name, tpe)?;
-
-            Some((id, length))
-        });
-
-        Ok(walker.collect())
+        WalkDir::new(path)
+            .into_iter()
+            .filter_map(|r| {
+                let entry = match listed(r, tpe)? {
+                    Ok(entry) => entry,
+                    Err(err) => return Some(Err(err)),
+                };
+                if !entry.file_type().is_file() {
+                    return None;
+                }
+                let name = entry.file_name().to_string_lossy();
+                let id = Id::parse_some(&name, tpe)?;
+                // A file removed since the folder was read is not listed.
+                let metadata = match listed(entry.metadata(), tpe)? {
+                    Ok(metadata) => metadata,
+                    Err(err) => return Some(Err(err)),
+                };
+                let length = length(Ok::<_, walkdir::Error>(metadata), &name, tpe)?;
+                Some(Ok((id, length)))
+            })
+            .collect()
     }
 
     /// Reads full data of the given file.
@@ -671,5 +695,42 @@ mod tests {
         let hooks_ran = fs::read_to_string(marker).unwrap();
         fs::remove_dir_all(repo).unwrap();
         assert_eq!(hooks_ran, "createdeletecreate");
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_listed_fails_the_listing() {
+        use rustic_core::ReadBackend;
+        use std::os::unix::fs::PermissionsExt;
+        let repo =
+            env::temp_dir().join(format!("rustic-local-backend-unlistable-{}", process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        let backend = LocalBackend::new(repo.to_string_lossy(), []).unwrap();
+        backend.create().unwrap();
+        backend
+            .write_bytes(
+                FileType::Snapshot,
+                &Id::random(),
+                false,
+                Bytes::from_static(b"one").into(),
+            )
+            .unwrap();
+        let snapshots = repo.join("snapshots");
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o000)).unwrap();
+        let listed = backend.list(FileType::Snapshot);
+        let sized = backend.list_with_size(FileType::Snapshot);
+        fs::set_permissions(&snapshots, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&snapshots).unwrap();
+        let missing = (
+            backend.list(FileType::Snapshot).unwrap(),
+            backend.list_with_size(FileType::Snapshot).unwrap(),
+        );
+        fs::remove_dir_all(&repo).unwrap();
+
+        assert!(listed.is_err(), "got {listed:?}");
+        assert!(sized.is_err(), "got {sized:?}");
+        assert!(
+            missing.0.is_empty() && missing.1.is_empty(),
+            "a missing folder lists nothing"
+        );
     }
 }

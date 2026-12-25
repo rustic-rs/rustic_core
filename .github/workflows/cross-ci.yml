@@ -83,6 +83,49 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
 
+      # `taiki-e/install-action` (invoked inside cross-ci-action) aborts
+      # when `unzip` is missing, which recent Windows runner images no
+      # longer ship.  Put a Python-backed shim on the step PATH instead
+      # (Python is guaranteed to exist on the runners).
+      - name: Provide unzip on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$HOME/bin"
+          cat > "$HOME/bin/unzip" <<'SH'
+          #!/bin/bash
+          # Minimal `unzip` shim backed by Python's zipfile module.
+          archive=""
+          members=()
+          while [ $# -gt 0 ]; do
+            case "$1" in
+              -q|-o|-qq) shift ;;
+              -d) shift 2 ;;
+              -*) shift ;;
+              *) if [ -z "$archive" ]; then archive="$1"; else members+=("$1"); fi; shift ;;
+            esac
+          done
+          if [ -z "$archive" ]; then
+            echo "unzip shim: no archive given" >&2
+            exit 1
+          fi
+          py=python
+          command -v python >/dev/null 2>&1 || py=python3
+          exec "$py" - "$archive" "${members[@]}" <<'PY'
+          import sys
+          import zipfile
+
+          with zipfile.ZipFile(sys.argv[1]) as archive:
+              if len(sys.argv) == 2:
+                  archive.extractall()
+              else:
+                  for member in sys.argv[2:]:
+                      archive.extract(member)
+          PY
+          SH
+          chmod +x "$HOME/bin/unzip"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
       - name: Run Cross-CI action
         uses: rustic-rs/cross-ci-action@main
         with:
