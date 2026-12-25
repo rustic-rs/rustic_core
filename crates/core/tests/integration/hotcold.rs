@@ -38,6 +38,16 @@ fn hot_cold(tar_gz_testdata: Result<TestSource>) -> Result<()> {
     // backup
     let snapshot = repo.backup(&opts, paths, SnapshotFile::default())?;
 
+    let hot_packs = be.repo_hot().unwrap().list(FileType::Pack)?;
+    let cold_only_pack = be_cold
+        .list(FileType::Pack)?
+        .into_iter()
+        .find(|id| !hot_packs.contains(id))
+        .ok_or_else(|| anyhow::anyhow!("expected a data pack in the cold repository"))?;
+    assert!(be_cold.read_full(FileType::Pack, &cold_only_pack).is_err());
+    let raw = repo.cat_file_raw(FileType::Pack, &cold_only_pack.to_hex()[..8])?;
+    assert_eq!(raw, be_cold.read_full(FileType::Pack, &cold_only_pack)?);
+
     // get all snapshots and check them
     let all_snapshots = repo.get_all_snapshots()?;
     assert_eq!(vec![snapshot], all_snapshots);
