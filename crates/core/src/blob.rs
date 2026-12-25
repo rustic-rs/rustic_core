@@ -7,7 +7,11 @@ use enum_map::{Enum, EnumMap};
 use serde_derive::{Deserialize, Serialize};
 use smallvec::{SmallVec, smallvec};
 
-use crate::define_new_id_struct;
+use crate::{
+    crypto::hasher::hash,
+    define_new_id_struct,
+    error::{ErrorKind, RusticError, RusticResult},
+};
 
 pub(super) mod constants {
     /// The maximum size of pack-part which is read at once from the backend.
@@ -88,6 +92,31 @@ impl<T: Default> Initialize<T> for BlobTypeMap<T> {
 }
 
 define_new_id_struct!(BlobId, "blob");
+
+impl BlobId {
+    /// Checks that a blob's plaintext hashes to this id.
+    ///
+    /// A blob is named by the SHA-256 hash of its plaintext. Its MAC only proves the repository's
+    /// key wrote it, so another valid blob of the same repository at the place the index gives,
+    /// by a storage or sync fault, would otherwise be read as this one.
+    ///
+    /// # Errors
+    ///
+    /// * If the hash of `data` is not this id, as a verification error with code `C004`.
+    pub(crate) fn verify(&self, data: &[u8]) -> RusticResult<()> {
+        let computed = hash(data);
+        if computed == **self {
+            return Ok(());
+        }
+        Err(RusticError::new(
+            ErrorKind::Verification,
+            "Verification failed: the content of blob {id} does not match its id (computed hash: {computed}). The pack holding it may be corrupted or misplaced. Please check the backend and run `rustic check --read-data`.",
+        )
+        .attach_context("id", self.to_string())
+        .attach_context("computed", computed.to_string())
+        .attach_error_code("C004"))
+    }
+}
 
 /// A marker trait for Ids which identify Blobs in pack files
 pub trait PackedId: Copy + Into<BlobId> + From<BlobId> {

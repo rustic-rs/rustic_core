@@ -44,22 +44,25 @@ impl IndexEntry {
         }
     }
 
-    /// Get a blob described by [`IndexEntry`] from the backend
+    /// Get the blob `id`, described by [`IndexEntry`], from the backend
     ///
     /// # Arguments
     ///
     /// * `be` - The backend to read from
+    /// * `id` - The id of the blob, which its content is checked against
     ///
     /// # Errors
     ///
-    // TODO:  add error! This function will return an error if the blob is not found in the backend.
-    pub fn read_data<B: DecryptReadBackend>(&self, be: &B) -> RusticResult<Bytes> {
+    /// * If the blob could not be read or decrypted.
+    /// * If the blob's content does not hash to `id`.
+    pub fn read_data<B: DecryptReadBackend>(&self, be: &B, id: &BlobId) -> RusticResult<Bytes> {
         let data = be.read_encrypted_partial(
             FileType::Pack,
             &self.pack,
             self.blob_type.is_cacheable(),
             self.location,
         )?;
+        id.verify(&data)?;
 
         Ok(data)
     }
@@ -179,7 +182,7 @@ pub trait ReadIndex {
                 .attach_context("id", id.to_string())
                 .attach_context("type", tpe.to_string()))
             },
-            |ie| ie.read_data(be),
+            |ie| ie.read_data(be, id),
         )
     }
 }
@@ -296,3 +299,56 @@ impl GlobalIndex {
 }
 
 impl ReadGlobalIndex for GlobalIndex {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use anyhow::Result;
+
+    use super::*;
+    use crate::{
+        backend::{MockBackend, decrypt::DecryptBackend},
+        crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
+        id::Id,
+    };
+
+    /// An index entry for `plaintext`, stored encrypted as the whole of a pack.
+    fn entry_for(plaintext: &[u8]) -> Result<(DecryptBackend<Key>, IndexEntry)> {
+        let key = Key::new();
+        let stored = Bytes::from(key.encrypt_data(plaintext)?);
+        let location = BlobLocation {
+            offset: 0,
+            length: u32::try_from(stored.len())?,
+            uncompressed_length: None,
+        };
+        let mut back = MockBackend::new();
+        let _ = back
+            .expect_read_partial()
+            .returning(move |_, _, _, _, _| Ok(stored.clone()));
+        let entry = IndexEntry {
+            blob_type: BlobType::Tree,
+            pack: PackId::from(Id::default()),
+            location,
+        };
+        Ok((DecryptBackend::new(Arc::new(back), key), entry))
+    }
+
+    #[test]
+    fn read_data_accepts_a_blob_whose_content_is_its_id() -> Result<()> {
+        let (be, entry) = entry_for(b"tree")?;
+        let data = entry.read_data(&be, &BlobId::from(hash(b"tree")))?;
+        assert_eq!(&data[..], b"tree");
+        Ok(())
+    }
+
+    #[test]
+    fn read_data_refuses_a_blob_whose_content_is_another_id() -> Result<()> {
+        let (be, entry) = entry_for(b"another tree")?;
+        let err = entry
+            .read_data(&be, &BlobId::from(hash(b"tree")))
+            .unwrap_err();
+        assert!(err.is_code("C004"), "{err}");
+        Ok(())
+    }
+}
