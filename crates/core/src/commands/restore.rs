@@ -841,8 +841,17 @@ impl RestorePlan {
     ) -> RusticResult<AddFileResult> {
         let mut open_file = dest.get_matching_file(&name, file.meta.size);
 
+        // A node whose size is 0 but which has content, as an archiver that read more than
+        // it stated wrote, is no empty file, and its size cannot vouch for a file that has it.
+        let has_content = file
+            .content
+            .as_ref()
+            .is_some_and(|content| !content.is_empty());
+        let size_holds = file.meta.size > 0 || !has_content;
+
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
+            && !has_content
             && let Some(meta) = open_file
                 .as_ref()
                 .map(std::fs::File::metadata)
@@ -861,6 +870,7 @@ impl RestorePlan {
                 }
 
         if !ignore_mtime
+            && size_holds
             && let Some(meta) = open_file
                 .as_ref()
                 .map(std::fs::File::metadata)
