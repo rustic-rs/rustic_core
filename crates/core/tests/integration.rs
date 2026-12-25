@@ -25,6 +25,7 @@
 mod integration {
     mod append_only;
     mod backup;
+    mod blob_ids;
     mod check;
     mod chunker;
     mod copy;
@@ -33,7 +34,9 @@ mod integration {
     mod hotcold;
     mod key;
     mod ls;
+    mod missing_parent_tree;
     mod prune;
+    mod repair_index;
     mod repair_snapshots;
     mod restore;
     mod rewrite;

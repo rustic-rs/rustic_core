@@ -24,7 +24,7 @@ use crate::{
         local_destination::{LocalDestination, LocalDestinationErrorKind},
         node::{Node, NodeType},
     },
-    blob::{BlobLocation, BlobLocations},
+    blob::{BlobId, BlobLocation, BlobLocations, DataId},
     error::{ErrorKind, RusticError, RusticResult},
     repofile::packfile::PackId,
     repository::{IndexedFull, IndexedTree, Open, Repository},
@@ -36,7 +36,9 @@ pub(crate) mod constants {
 }
 
 type Filenames = Vec<PathBuf>;
-type RestoreInfo = BTreeMap<(PackId, BlobLocation), SmallVec<[FileLocation; 1]>>;
+/// Where each file takes each blob from, by the pack and place holding it and the blob's id, which
+/// its content is checked against.
+type RestoreInfo = BTreeMap<(PackId, BlobLocation, DataId), SmallVec<[FileLocation; 1]>>;
 
 #[allow(clippy::struct_excessive_bools)]
 #[cfg_attr(feature = "clap", derive(clap::Parser))]
@@ -511,10 +513,13 @@ pub(crate) fn set_metadata(
         .unwrap_or_else(|_| warn!("restore {}: setting file times failed.", path.display()));
 }
 
+/// The files a blob is written to, each by its index and the offset in it.
+type BlobTargets = SmallVec<[(usize, u64); 1]>;
+
 struct PackInfo {
     pack_id: PackId,
     from_file: Option<(usize, u64, u32)>,
-    locations: BlobLocations<SmallVec<[(usize, u64); 1]>>,
+    locations: BlobLocations<(DataId, BlobTargets)>,
 }
 
 impl PackInfo {
@@ -589,7 +594,7 @@ fn restore_contents<S: Open>(
 
     let packs: Vec<_> = restore_info
         .into_iter()
-        .map(|((pack_id, bl), fls)| {
+        .map(|((pack_id, bl, id), fls)| {
             let from_file = fls
                 .iter()
                 .find(|fl| fl.matches)
@@ -604,7 +609,7 @@ fn restore_contents<S: Open>(
             PackInfo {
                 pack_id,
                 from_file,
-                locations: BlobLocations::from_blob_location(bl, name_dests),
+                locations: BlobLocations::from_blob_location(bl, (id, name_dests)),
             }
         })
         // optimize reading from backend by reading many blobs in a row
@@ -677,7 +682,7 @@ fn restore_contents<S: Open>(
                     };
 
                     // save into needed files in parallel
-                    for (bl, name_dests) in blobs {
+                    for (bl, (id, name_dests)) in blobs {
                         let size = bl.data_length().into();
                         let data = if from_file.is_some() {
                             read_data.clone()
@@ -686,10 +691,15 @@ fn restore_contents<S: Open>(
                                 .expect("convert from u32 to usize should not fail!");
                             let end = usize::try_from(bl.offset + bl.length - offset)
                                 .expect("convert from u32 to usize should not fail!");
-                            match be.read_encrypted_from_partial(
-                                &read_data[start..end],
-                                bl.uncompressed_length,
-                            ) {
+                            match be
+                                .read_encrypted_from_partial(
+                                    &read_data[start..end],
+                                    bl.uncompressed_length,
+                                )
+                                .and_then(|data| {
+                                    BlobId::from(*id).verify(&data)?;
+                                    Ok(data)
+                                }) {
                                 Ok(data) => data,
                                 Err(err) => {
                                     fail(err);
@@ -831,8 +841,17 @@ impl RestorePlan {
     ) -> RusticResult<AddFileResult> {
         let mut open_file = dest.get_matching_file(&name, file.meta.size);
 
+        // A node whose size is 0 but which has content, as an archiver that read more than
+        // it stated wrote, is no empty file, and its size cannot vouch for a file that has it.
+        let has_content = file
+            .content
+            .as_ref()
+            .is_some_and(|content| !content.is_empty());
+        let size_holds = file.meta.size > 0 || !has_content;
+
         // Empty files which exists with correct size should always return Ok(Existing)!
         if file.meta.size == 0
+            && !has_content
             && let Some(meta) = open_file
                 .as_ref()
                 .map(std::fs::File::metadata)
@@ -851,6 +870,7 @@ impl RestorePlan {
                 }
 
         if !ignore_mtime
+            && size_holds
             && let Some(meta) = open_file
                 .as_ref()
                 .map(std::fs::File::metadata)
@@ -896,7 +916,7 @@ impl RestorePlan {
                 .as_mut()
                 .is_some_and(|file| id.blob_matches_reader(length, file));
 
-            let blob_location = self.r.entry((ie.pack, bl)).or_default();
+            let blob_location = self.r.entry((ie.pack, bl, *id)).or_default();
             blob_location.push(FileLocation {
                 file_idx,
                 file_start: file_pos,
@@ -931,7 +951,7 @@ impl RestorePlan {
             .iter()
             // filter out packs which we need
             .filter(|(_, fls)| fls.iter().all(|fl| !fl.matches))
-            .map(|((pack, _), _)| *pack)
+            .map(|((pack, _, _), _)| *pack)
             .dedup()
             .collect()
     }

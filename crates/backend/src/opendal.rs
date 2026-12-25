@@ -634,6 +634,103 @@ fn config_exists(result: opendal::Result<bool>) -> RusticResult<bool> {
     }
 }
 
+#[derive(Debug)]
+/// Describes an open file from the local backend.
+pub struct OpenFile(Arc<OpenDALBackend>, String);
+
+impl ReadSourceOpen for OpenFile {
+    type Reader = StdReader;
+
+    /// Open the file from the local backend.
+    ///
+    /// # Returns
+    ///
+    /// The read handle to the file from the local backend.
+    ///
+    /// # Errors
+    ///
+    /// * If the file could not be opened.
+    fn open(self) -> RusticResult<Self::Reader> {
+        let path = self.1;
+
+        let reader = || self.0.operator.reader(&path)?.into_std_read(..);
+
+        let reader = reader()
+        .map_err(|err| {
+            RusticError::with_source(
+                ErrorKind::InputOutput,
+                "Failed to open file at `{path}`. Please make sure the file exists and is accessible.",
+                err,
+            )
+            .attach_context("path", path)
+        })?;
+        Ok(reader)
+    }
+}
+
+// Walk doesn't implement Debug
+#[allow(missing_debug_implementations)]
+/// A Lister for a `OpenDALSource`
+pub struct OpenDALLister(IntoIter<Entry>, Arc<OpenDALBackend>);
+
+impl Iterator for OpenDALLister {
+    type Item = RusticResult<ReadSourceEntry<OpenFile>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Ok(self.0.next().map(|e| {
+            let path = e.path();
+            // strip "/" suffix from dirs
+            let path = path.strip_suffix('/').unwrap_or(path);
+            let name = OsStr::new(e.name());
+            let metadata = e.metadata();
+            let node_type = if metadata.is_dir() {
+                NodeType::Dir
+            } else {
+                NodeType::File
+            };
+            let meta = rustic_core::repofile::Metadata {
+                mtime: metadata
+                    .last_modified()
+                    .map(opendal::raw::Timestamp::into_inner),
+                size: metadata.content_length(),
+                ..Default::default()
+            };
+            let node = Node::new_node(name, node_type, meta);
+            let open = Some(OpenFile(self.1.clone(), path.to_string()));
+            ReadSourceEntry {
+                path: path.into(),
+                node,
+                open,
+            }
+        }))
+        .transpose()
+    }
+}
+
+#[allow(missing_debug_implementations)]
+/// A source to backup using openDAL for the access
+pub struct OpenDALReadSource {
+    entries: Vec<Entry>,
+    be: Arc<OpenDALBackend>,
+}
+
+impl ReadSource for OpenDALReadSource {
+    type Open = OpenFile;
+    type Iter = OpenDALLister;
+    /// Returns the size of the source.
+    fn size(&self) -> RusticResult<Option<u64>> {
+        let size = self
+            .entries
+            .iter()
+            .map(|e| e.metadata().content_length())
+            .sum();
+        Ok(Some(size))
+    }
+    fn entries(&self) -> Self::Iter {
+        OpenDALLister(self.entries.clone().into_iter(), self.be.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -779,102 +876,5 @@ mod tests {
             debug.contains("Context:"),
             "Debug should dump context, got: {debug}"
         );
-    }
-}
-
-#[derive(Debug)]
-/// Describes an open file from the local backend.
-pub struct OpenFile(Arc<OpenDALBackend>, String);
-
-impl ReadSourceOpen for OpenFile {
-    type Reader = StdReader;
-
-    /// Open the file from the local backend.
-    ///
-    /// # Returns
-    ///
-    /// The read handle to the file from the local backend.
-    ///
-    /// # Errors
-    ///
-    /// * If the file could not be opened.
-    fn open(self) -> RusticResult<Self::Reader> {
-        let path = self.1;
-
-        let reader = || self.0.operator.reader(&path)?.into_std_read(..);
-
-        let reader = reader()
-        .map_err(|err| {
-            RusticError::with_source(
-                ErrorKind::InputOutput,
-                "Failed to open file at `{path}`. Please make sure the file exists and is accessible.",
-                err,
-            )
-            .attach_context("path", path)
-        })?;
-        Ok(reader)
-    }
-}
-
-// Walk doesn't implement Debug
-#[allow(missing_debug_implementations)]
-/// A Lister for a `OpenDALSource`
-pub struct OpenDALLister(IntoIter<Entry>, Arc<OpenDALBackend>);
-
-impl Iterator for OpenDALLister {
-    type Item = RusticResult<ReadSourceEntry<OpenFile>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        Ok(self.0.next().map(|e| {
-            let path = e.path();
-            // strip "/" suffix from dirs
-            let path = path.strip_suffix('/').unwrap_or(path);
-            let name = OsStr::new(e.name());
-            let metadata = e.metadata();
-            let node_type = if metadata.is_dir() {
-                NodeType::Dir
-            } else {
-                NodeType::File
-            };
-            let meta = rustic_core::repofile::Metadata {
-                mtime: metadata
-                    .last_modified()
-                    .map(opendal::raw::Timestamp::into_inner),
-                size: metadata.content_length(),
-                ..Default::default()
-            };
-            let node = Node::new_node(name, node_type, meta);
-            let open = Some(OpenFile(self.1.clone(), path.to_string()));
-            ReadSourceEntry {
-                path: path.into(),
-                node,
-                open,
-            }
-        }))
-        .transpose()
-    }
-}
-
-#[allow(missing_debug_implementations)]
-/// A source to backup using openDAL for the access
-pub struct OpenDALReadSource {
-    entries: Vec<Entry>,
-    be: Arc<OpenDALBackend>,
-}
-
-impl ReadSource for OpenDALReadSource {
-    type Open = OpenFile;
-    type Iter = OpenDALLister;
-    /// Returns the size of the source.
-    fn size(&self) -> RusticResult<Option<u64>> {
-        let size = self
-            .entries
-            .iter()
-            .map(|e| e.metadata().content_length())
-            .sum();
-        Ok(Some(size))
-    }
-    fn entries(&self) -> Self::Iter {
-        OpenDALLister(self.entries.clone().into_iter(), self.be.clone())
     }
 }

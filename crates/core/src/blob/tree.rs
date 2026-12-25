@@ -25,7 +25,7 @@ use crate::{
         decrypt::DecryptReadBackend,
         node::{Metadata, Node, NodeType},
     },
-    blob::{BlobType, tree::excludes::Excludes},
+    blob::{BlobId, BlobType, tree::excludes::Excludes},
     crypto::hasher::hash,
     error::{ErrorKind, RusticError, RusticResult},
     impl_blobid,
@@ -149,7 +149,7 @@ impl Tree {
                 )
                 .attach_context("tree_id", id.to_string())
             })?
-            .read_data(be)?;
+            .read_data(be, &BlobId::from(*id))?;
 
         let tree = serde_json::from_slice(&data).map_err(|err| {
             RusticError::with_source(
@@ -906,8 +906,8 @@ pub(crate) fn merge_trees(
                 // Add node to nodes list
                 nodes.push(node);
                 // next node has other name; merge present nodes
-                tree.add(merge_nodes(be, index, nodes, cmp, save, summary)?);
-                nodes = Vec::new();
+                let nodes_take = mem::take(&mut nodes);
+                tree.add(merge_nodes(be, index, nodes_take, cmp, save, summary)?);
                 // use this node as new node
                 (node, num) = (new_node, new_num);
             }

@@ -79,7 +79,7 @@ impl RusticTime {
         let zone = pieces.to_time_zone()?.unwrap_or_else(|| {
             pieces
                 .to_numeric_offset()
-                .map_or_else(|| default_zone, TimeZone::fixed)
+                .map_or(default_zone, TimeZone::fixed)
         });
         dt.to_zoned_datetime(zone)
     }
@@ -154,7 +154,7 @@ pub use {
     crate::{
         backend::{
             ALL_FILE_TYPES, FileType,
-            node::{Metadata, Node, NodeType},
+            node::{ExtendedAttribute, Metadata, Node, NodeType},
         },
         blob::{ALL_BLOB_TYPES, BlobType, tree::Tree},
     },

@@ -283,10 +283,9 @@ impl<BE: DecryptWriteBackend> Packer<BE> {
                     // check again if id is already contained
                     // TODO: We may still save duplicate blobs - the indexer is only updated when the packfile write has completed
                     .filter(|res| {
-                        res.as_ref().map_or_else(
-                            |_| true,
-                            |(_, id, _, _)| !indexer.read().unwrap().has(blob_type, id),
-                        )
+                        res.as_ref().map_or(true, |(_, id, _, _)| {
+                            !indexer.read().unwrap().has(blob_type, id)
+                        })
                     })
                     .try_for_each(|item: RusticResult<_>| -> RusticResult<()> {
                         let (data, id, data_len, ul) = item?;
@@ -1053,6 +1052,7 @@ impl<BE: DecryptFullBackend> BlobCopier<BE> {
             let data = self
                 .be_src
                 .read_encrypted_from_partial(slice, blob.uncompressed_length)?;
+            blob_id.verify(&data)?;
 
             self.packer.add(data, blob_id).map_err(|err| {
                 RusticError::with_source(
