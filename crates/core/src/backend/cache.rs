@@ -19,7 +19,7 @@ use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use crate::{
-    backend::{BytesList, FileType, ReadBackend, WriteBackend},
+    backend::{BytesList, FileType, ReadBackend, WriteBackend, decrypt::verify_file_id},
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
     repofile::configfile::RepositoryId,
@@ -117,7 +117,18 @@ impl ReadBackend for CachedBackend {
             }
 
             match self.cache.read_full(tpe, id) {
-                Ok(Some(data)) => return Ok(data),
+                Ok(Some(data)) if verify_file_id(tpe, id, &data).is_ok() => return Ok(data),
+                // A cached copy that is not the file is dropped and the file read from the
+                // backend once, as restic does, so a damaged cache does not fail every later call.
+                Ok(Some(_)) => {
+                    warn!("cached {tpe:?},{id} does not match its id, reading it from the backend");
+                    if let Err(err) = self.cache.remove(tpe, id) {
+                        warn!(
+                            "Error in cache backend removing {tpe:?},{id}: {}",
+                            err.display_log()
+                        );
+                    }
+                }
                 Ok(None) => {}
                 Err(err) => warn!(
                     "Error in cache backend reading {tpe:?},{id}: {}",
@@ -195,6 +206,25 @@ impl ReadBackend for CachedBackend {
             }
         } else {
             self.be.read_partial(tpe, id, cacheable, offset, length)
+        }
+    }
+
+    /// Removes the cached copy of the given file, so the next read takes it
+    /// from the backend and caches it again, and says whether there was one.
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        let _guard = self.lock_pool.blocking_lock(*id);
+        if !self.cache.path(tpe, id).exists() {
+            return false;
+        }
+        match self.cache.remove(tpe, id) {
+            Ok(()) => true,
+            Err(err) => {
+                warn!(
+                    "Error in cache backend removing {tpe:?},{id}: {}",
+                    err.display_log()
+                );
+                false
+            }
         }
     }
     fn needs_warm_up(&self) -> bool {
