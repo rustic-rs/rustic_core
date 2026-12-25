@@ -97,7 +97,7 @@ pub(crate) fn repair_index<S: Open>(
                         ..Default::default()
                     };
                     if !dry_run {
-// write the rebuilt pack entry with its original mark
+                        // write the rebuilt pack entry with its original mark
                         indexer.write().unwrap().add(pack)?;
                     }
                 }
