@@ -165,7 +165,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> TreeModifier<'a, BE, I> {
         };
 
         visitor.post_process(path, id, new_id, &new_tree);
-        Ok(new_id.map_or_else(|| ModifierChange::Unchanged, ModifierChange::Changed))
+        Ok(new_id.map_or(ModifierChange::Unchanged, ModifierChange::Changed))
     }
 
     pub fn save_tree(&self, new_tree: &Tree) -> RusticResult<TreeId> {
