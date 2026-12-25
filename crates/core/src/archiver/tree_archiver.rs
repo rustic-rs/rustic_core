@@ -177,9 +177,11 @@ impl<'a, BE: DecryptWriteBackend, I: ReadGlobalIndex> TreeArchiver<'a, BE, I> {
         self.summary.total_dirsize_processed += dirsize;
         match parent {
             ParentResult::Matched(p_id) if id == *p_id => {
+                // The parent's tree is reused, but it is written again below
+                // when the index lacks it, e.g. after its pack was lost and
+                // the index repaired.
                 debug!("unchanged tree: {}", path.display());
                 self.summary.dirs_unmodified += 1;
-                return Ok(id);
             }
             ParentResult::NotFound => {
                 debug!("new       tree: {} {dirsize_bytes}", path.display());

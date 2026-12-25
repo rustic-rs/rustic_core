@@ -538,16 +538,13 @@ impl LocalDestination {
     /// # Errors
     ///
     /// * If listing the extended attributes failed.
-    /// * If getting an extended attribute failed.
-    /// * If setting an extended attribute failed.
+    /// * If getting or setting an extended attribute failed. Every other
+    ///   extended attribute is still set; the first error is returned, and each
+    ///   one is logged as a warning.
     ///
     /// # Returns
     ///
     /// Ok if the extended attributes were set.
-    ///
-    /// # Panics
-    ///
-    /// * If the extended attributes could not be set.
     pub(crate) fn set_extended_attributes(
         &self,
         item: impl AsRef<Path>,
@@ -555,6 +552,29 @@ impl LocalDestination {
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
         let mut done = vec![false; extended_attributes.len()];
+
+        // One extended attribute that cannot be set must not keep the others
+        // from being restored. Without CAP_SYS_ADMIN, setting a `trusted.*` or
+        // `security.*` name fails with EPERM; on XFS, a snapshot taken with
+        // CAP_SYS_ADMIN holds `trusted.SGI_ACL_FILE` and `trusted.SGI_ACL_DEFAULT`
+        // beside `system.posix_acl_access` and `system.posix_acl_default`, so
+        // stopping at the first failure lost the POSIX ACLs listed after it.
+        let mut first_error = None;
+        let mut failed = |err: LocalDestinationErrorKind| {
+            warn!("{err}");
+            if first_error.is_none() {
+                first_error = Some(err);
+            }
+        };
+        let set = |name: &str, value: &Option<Vec<u8>>| {
+            xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())).map_err(|err| {
+                LocalDestinationErrorKind::SettingXattrFailed {
+                    name: name.to_string(),
+                    filename: filename.clone(),
+                    source: err,
+                }
+            })
+        };
 
         for curr_name in xattr::list(&filename).map_err(|err| {
             LocalDestinationErrorKind::ListingXattrsFailed {
@@ -566,22 +586,21 @@ impl LocalDestination {
                 |(_, ExtendedAttribute { name, .. })| name == curr_name.to_string_lossy().as_ref(),
             ) {
                 Some((index, ExtendedAttribute { name, value })) => {
-                    let curr_value = xattr::get(&filename, name).map_err(|err| {
-                        LocalDestinationErrorKind::GettingXattrFailed {
-                            name: name.clone(),
-                            filename: filename.clone(),
-                            source: err,
-                        }
-                    })?;
-                    if value != &curr_value {
-                        xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new()))
-                            .map_err(|err| LocalDestinationErrorKind::SettingXattrFailed {
+                    done[index] = true;
+                    let differs = match xattr::get(&filename, name) {
+                        Ok(curr_value) => value != &curr_value,
+                        Err(err) => {
+                            failed(LocalDestinationErrorKind::GettingXattrFailed {
                                 name: name.clone(),
                                 filename: filename.clone(),
                                 source: err,
-                            })?;
+                            });
+                            true
+                        }
+                    };
+                    if differs && let Err(err) = set(name, value) {
+                        failed(err);
                     }
-                    done[index] = true;
                 }
                 None => {
                     if let Err(err) = xattr::remove(&filename, &curr_name) {
@@ -596,18 +615,14 @@ impl LocalDestination {
         }
 
         for (index, ExtendedAttribute { name, value }) in extended_attributes.iter().enumerate() {
-            if !done[index] {
-                xattr::set(&filename, name, value.as_ref().unwrap_or(&Vec::new())).map_err(
-                    |err| LocalDestinationErrorKind::SettingXattrFailed {
-                        name: name.clone(),
-                        filename: filename.clone(),
-                        source: err,
-                    },
-                )?;
+            if !done[index]
+                && let Err(err) = set(name, value)
+            {
+                failed(err);
             }
         }
 
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Set length of `item` (relative to the base path)
@@ -1013,6 +1028,39 @@ mod tests {
         assert!(dest.set_permission("docs", &fifo).is_err());
 
         assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o600);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn set_extended_attributes_sets_the_others_when_one_fails()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        fs::write(temp.path().join("file"), "restored")?;
+        if xattr::set(temp.path().join("file"), "user.probe", b"1").is_err() {
+            // The filesystem of the temporary directory has no user xattrs.
+            return Ok(());
+        }
+        xattr::remove(temp.path().join("file"), "user.probe")?;
+        let attributes = [
+            // No such namespace: setting it fails for everyone, root included.
+            ExtendedAttribute {
+                name: "rustic.unsupported".to_string(),
+                value: Some(b"x".to_vec()),
+            },
+            ExtendedAttribute {
+                name: "user.after".to_string(),
+                value: Some(b"kept".to_vec()),
+            },
+        ];
+
+        assert!(dest.set_extended_attributes("file", &attributes).is_err());
+
+        assert_eq!(
+            xattr::get(temp.path().join("file"), "user.after")?,
+            Some(b"kept".to_vec())
+        );
         Ok(())
     }
 
