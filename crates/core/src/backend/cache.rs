@@ -2,14 +2,20 @@ use std::{
     collections::HashMap,
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
+#[cfg(windows)]
+use std::time::Duration;
+
+#[cfg(windows)]
+use backon::{BlockingRetryableWithContext, ExponentialBuilder};
 use bytes::Bytes;
 use dirs::cache_dir;
 use lockable::LockPool;
 use log::{trace, warn};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use crate::{
@@ -603,13 +609,14 @@ impl Cache {
 
         // rename temporary file to real file
         let filename = self.path(tpe, id);
-        _ = file.persist(&filename).map_err(|err| {
+        let filename_tmp = file.path().to_path_buf();
+        persist_replacing(file, &filename).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to move `{path_tmp}` to `{path}`",
-                err.error,
+                err,
             )
-            .attach_context("path_tmp", err.file.path().display().to_string())
+            .attach_context("path_tmp", filename_tmp.display().to_string())
             .attach_context("path", filename.display().to_string())
             .ask_report()
         })?;
@@ -645,6 +652,53 @@ impl Cache {
     }
 }
 
+#[cfg(windows)]
+mod constants {
+    use super::Duration;
+
+    pub(super) const REPLACE_INITIAL_DELAY: Duration = Duration::from_millis(1);
+    pub(super) const REPLACE_MAX_RETRIES: usize = 8;
+}
+
+#[cfg(not(windows))]
+fn persist_replacing(file: NamedTempFile, target: &Path) -> io::Result<()> {
+    _ = file.persist(target)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn persist_replacing(file: NamedTempFile, target: &Path) -> io::Result<()> {
+    let backoff = ExponentialBuilder::default()
+        .with_min_delay(constants::REPLACE_INITIAL_DELAY)
+        .with_max_times(constants::REPLACE_MAX_RETRIES);
+
+    let persist = |file: Option<NamedTempFile>| {
+        let file = file.expect("a failed persist should give the file back");
+        match file.persist(target) {
+            Ok(_) => (None, Ok(())),
+            Err(err) => (Some(err.file), Err(err.error)),
+        }
+    };
+
+    let (_, result) = persist
+        .retry(backoff)
+        .context(Some(file))
+        .when(is_concurrent_replace)
+        .call();
+    result
+}
+
+#[cfg(windows)]
+fn is_concurrent_replace(err: &io::Error) -> bool {
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -662,15 +716,19 @@ mod tests {
         let content: Vec<u8> = (0..1024 * 1024u32).map(|n| (n % 251) as u8).collect();
 
         for _ in 0..10 {
-            let succeeded = std::thread::scope(|scope| {
+            let failures = std::thread::scope(|scope| {
                 let writers = [(); 8].map(|()| {
                     scope.spawn(|| {
                         cache.write_bytes(FileType::Pack, &id, &BytesList::from(content.clone()))
                     })
                 });
-                writers.map(|writer| writer.join().is_ok_and(|written| written.is_ok()))
+                writers
+                    .into_iter()
+                    .filter_map(|writer| writer.join().unwrap().err())
+                    .map(|err| err.display_log())
+                    .collect::<Vec<_>>()
             });
-            assert_eq!(succeeded, [true; 8]);
+            assert!(failures.is_empty(), "{failures:#?}");
             assert_eq!(fs::read(cache.path(FileType::Pack, &id))?, content);
         }
 

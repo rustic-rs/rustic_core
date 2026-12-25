@@ -1,0 +1,223 @@
+//! Reproductions of races between two clients of one lock-free repository.
+//!
+//! A `Hooked` backend runs a second client's work at a chosen point of the
+//! first client's call: right after a listing returns, before the first
+//! client reads what it listed.
+
+use std::sync::{Arc, Mutex};
+
+use anyhow::Result;
+use bytes::Bytes;
+use tempfile::tempdir;
+
+use rustic_core::{
+    BackupOptions, BytesList, ConfigOptions, Credentials, FileType, Id, IndexedFullStatus,
+    KeyOptions, LsOptions, OpenStatus, PathList, PruneOptions, ReadBackend, Repository,
+    RepositoryBackends, RepositoryOptions, RusticResult, WriteBackend,
+    repofile::{MasterKey, SnapshotFile},
+};
+use rustic_testing::backend::in_memory_backend::InMemoryBackend;
+
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// The hooked storage, the first client (through the hook), the second
+/// client (around it) and their key.
+type TwoClients = (
+    Arc<Hooked>,
+    Repository<OpenStatus>,
+    Repository<OpenStatus>,
+    MasterKey,
+);
+
+/// A backend that runs a hook once, right after a listing of one file type
+/// returns.
+struct Hooked {
+    inner: Arc<dyn WriteBackend>,
+    after_list: Mutex<Option<(FileType, Hook)>>,
+}
+
+impl std::fmt::Debug for Hooked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Hooked")
+    }
+}
+
+impl Hooked {
+    fn new(inner: Arc<dyn WriteBackend>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            after_list: Mutex::new(None),
+        })
+    }
+
+    fn after_listing(&self, tpe: FileType, hook: impl FnOnce() + Send + 'static) {
+        *self.after_list.lock().unwrap() = Some((tpe, Box::new(hook)));
+    }
+}
+
+impl ReadBackend for Hooked {
+    fn location(&self) -> String {
+        self.inner.location()
+    }
+
+    fn list_with_size(&self, tpe: FileType) -> RusticResult<Vec<(Id, u32)>> {
+        let listing = self.inner.list_with_size(tpe)?;
+        let hook = {
+            let mut slot = self.after_list.lock().unwrap();
+            match slot.take() {
+                Some((t, hook)) if t == tpe => Some(hook),
+                other => {
+                    *slot = other;
+                    None
+                }
+            }
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(listing)
+    }
+
+    fn read_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
+        self.inner.read_full(tpe, id)
+    }
+
+    fn read_partial(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        offset: u32,
+        length: u32,
+    ) -> RusticResult<Bytes> {
+        self.inner.read_partial(tpe, id, cacheable, offset, length)
+    }
+
+    fn warmup_path(&self, tpe: FileType, id: &Id) -> String {
+        self.inner.warmup_path(tpe, id)
+    }
+}
+
+impl WriteBackend for Hooked {
+    fn create(&self) -> RusticResult<()> {
+        self.inner.create()
+    }
+
+    fn write_bytes(
+        &self,
+        tpe: FileType,
+        id: &Id,
+        cacheable: bool,
+        content: BytesList,
+    ) -> RusticResult<()> {
+        self.inner.write_bytes(tpe, id, cacheable, content)
+    }
+
+    fn remove(&self, tpe: FileType, id: &Id, cacheable: bool) -> RusticResult<()> {
+        self.inner.remove(tpe, id, cacheable)
+    }
+}
+
+/// Opens a client on `be`, uncached, so every read goes to the backend.
+fn client(be: Arc<dyn WriteBackend>, key: &MasterKey) -> Result<Repository<OpenStatus>> {
+    let repo = Repository::new(
+        &RepositoryOptions::default().no_cache(true),
+        &RepositoryBackends::new(be, None),
+    )?
+    .open(&Credentials::Masterkey(key.clone()))?;
+    Ok(repo)
+}
+
+/// A repository holding `backups` backups, the hooked first client and a
+/// second client that reaches the same storage without the hook.
+fn two_clients(backups: &[&str]) -> Result<TwoClients> {
+    let storage: Arc<dyn WriteBackend> = Arc::new(InMemoryBackend::new());
+    let key = MasterKey::new();
+    let mut repo = Repository::new(
+        &RepositoryOptions::default().no_cache(true),
+        &RepositoryBackends::new(storage.clone(), None),
+    )?
+    .init(
+        &Credentials::Masterkey(key.clone()),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
+    for content in backups {
+        repo = backup(repo, content)?;
+    }
+    let hooked = Hooked::new(storage.clone());
+    let first = client(hooked.clone(), &key)?;
+    let second = client(storage, &key)?;
+    Ok((hooked, first, second, key))
+}
+
+/// Backs up one file holding `content`.
+fn backup(repo: Repository<OpenStatus>, content: &str) -> Result<Repository<OpenStatus>> {
+    let source = tempdir()?;
+    let path = source.path().join(content);
+    std::fs::write(&path, content)?;
+    let indexed = repo.to_indexed_ids()?;
+    _ = indexed.backup(
+        &BackupOptions::default(),
+        &PathList::from_iter(Some(path)),
+        SnapshotFile::default(),
+    )?;
+    Ok(indexed.drop_index())
+}
+
+/// Every file of every snapshot reads through the repository's index.
+fn every_file_reads(repo: &Repository<IndexedFullStatus>) -> Result<()> {
+    for snap in repo.get_all_snapshots()? {
+        let read = || -> RusticResult<()> {
+            let root = repo.node_from_snapshot_and_path(&snap, "")?;
+            for item in repo.ls(&root, &LsOptions::default())? {
+                let (_, node) = item?;
+                if node.is_file() {
+                    let file = repo.open_file(&node)?;
+                    _ = repo.read_file_at(&file, 0, 1)?;
+                }
+            }
+            Ok(())
+        };
+        if let Err(err) = read() {
+            panic!(
+                "snapshot {} does not read through the index: {}",
+                snap.id,
+                err.display_log()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A backup that writes its index after prune reads the index, and its
+/// snapshot before prune would list the snapshots, does not fail the prune,
+/// and the prune and the next one keep its data.
+#[test]
+fn prune_plan_accepts_a_backup_written_during_its_index_read() -> Result<()> {
+    let (hooked, first, second, key) = two_clients(&["a"])?;
+    let storage = hooked.inner.clone();
+
+    // The second client's backup runs right after prune lists the index files.
+    hooked.after_listing(FileType::Index, move || {
+        _ = backup(second, "b").expect("the second client's backup");
+    });
+    let opts = PruneOptions::default();
+    let plan = first.prune_plan(&opts);
+
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(err) => panic!(
+            "prune plan fails on a sound repository: {}",
+            err.display_log()
+        ),
+    };
+    first.prune(&opts, plan)?;
+    every_file_reads(&client(storage.clone(), &key)?.to_indexed()?)?;
+
+    let repo = client(storage.clone(), &key)?;
+    let opts = opts.keep_marked(jiff::Span::new());
+    let plan = repo.prune_plan(&opts)?;
+    repo.prune(&opts, plan)?;
+    every_file_reads(&client(storage, &key)?.to_indexed()?)
+}

@@ -4,7 +4,8 @@ use std::{fs::File, io::Read, sync::Arc};
 use anyhow::Result;
 use rstest::rstest;
 use rustic_core::{
-    Credentials, FileType, Id, Repository, RepositoryBackends, RepositoryOptions, WriteBackend,
+    ConfigOptions, Credentials, FileType, Id, KeyOptions, ReadBackend, Repository,
+    RepositoryBackends, RepositoryOptions, WriteBackend,
 };
 use rustic_testing::backend::in_memory_backend::InMemoryBackend;
 use sha2::{Digest, Sha256};
@@ -48,6 +49,48 @@ fn test_keys_failing_passes() -> Result<()> {
         repo.open(&Credentials::password("test"))
             .is_err_and(|err| !err.is_incorrect_password())
     );
+    Ok(())
+}
+
+#[rstest]
+#[case::stray_key_listed_first(true)]
+#[case::stray_key_listed_last(false)]
+// a key file left by an interrupted `init` unwraps with the same password, but holds another
+// master key: `open` must skip it and use the key file whose master key decrypts the config
+fn test_stray_key_with_same_password_passes(#[case] stray_listed_first: bool) -> Result<()> {
+    let be = Arc::new(InMemoryBackend::new());
+    init_repo(&be)?;
+    let key_id = be.list(FileType::Key)?[0];
+
+    let (stray_id, stray_key) = loop {
+        let other = Arc::new(InMemoryBackend::new());
+        init_repo(&other)?;
+        let id = other.list(FileType::Key)?[0];
+        if (id < key_id) == stray_listed_first {
+            break (id, other.read_full(FileType::Key, &id)?);
+        }
+    };
+    be.write_bytes(FileType::Key, &stray_id, true, stray_key.into())?;
+
+    let repo = Repository::new(
+        &RepositoryOptions::default(),
+        &RepositoryBackends::new(be, None),
+    )?;
+    let res = repo.open(&Credentials::password("test"));
+    assert!(res.is_ok(), "open failed: {:?}", res.err());
+    Ok(())
+}
+
+fn init_repo(be: &Arc<InMemoryBackend>) -> Result<()> {
+    let repo = Repository::new(
+        &RepositoryOptions::default(),
+        &RepositoryBackends::new(be.clone(), None),
+    )?;
+    _ = repo.init(
+        &Credentials::password("test"),
+        &KeyOptions::default(),
+        &ConfigOptions::default(),
+    )?;
     Ok(())
 }
 
