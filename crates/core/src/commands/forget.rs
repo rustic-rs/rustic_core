@@ -348,10 +348,13 @@ fn equal_month(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
 ///
 /// # Returns
 ///
-/// Whether the week of the snapshots is equal
+/// Whether the ISO week of the snapshots is equal
+///
+/// An ISO week belongs to the ISO week-numbering year, which differs from the
+/// calendar year for the days around New Year, so both are compared.
 fn equal_week(sn1: &SnapshotFile, sn2: &SnapshotFile) -> bool {
-    equal_year(sn1, sn2)
-        && sn1.time.clone().iso_week_date().week() == sn2.time.clone().iso_week_date().week()
+    let (week1, week2) = (sn1.time.iso_week_date(), sn2.time.iso_week_date());
+    week1.year() == week2.year() && week1.week() == week2.week()
 }
 
 /// Evaluate the day of the given snapshots
@@ -826,6 +829,47 @@ mod tests {
         let (first, second) = (snapshot_at(first)?, snapshot_at(second)?);
 
         assert_eq!(equal_minute(&first, &second), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::one_iso_week_across_new_year("2024-12-30 10:00:00", "2025-01-02 10:00:00", true)]
+    #[case::week_53_across_new_year("2026-12-31 10:00:00", "2027-01-03 10:00:00", true)]
+    #[case::week_1_of_two_iso_years("2024-01-01 10:00:00", "2024-12-30 10:00:00", false)]
+    #[case::week_52_and_53("2026-12-27 10:00:00", "2026-12-28 10:00:00", false)]
+    fn equal_week_compares_the_iso_year_and_week(
+        #[case] first: &str,
+        #[case] second: &str,
+        #[case] expected: bool,
+    ) -> Result<()> {
+        let (first, second) = (snapshot_at(first)?, snapshot_at(second)?);
+
+        assert_eq!(equal_week(&first, &second), expected);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_weekly_keeps_one_snapshot_of_an_iso_week_across_new_year() -> Result<()> {
+        // Daily snapshots from 2026-12-20 to 2027-01-10; ISO week 2026-W53
+        // runs from Monday 2026-12-28 to Sunday 2027-01-03.
+        let start = parse_time("2026-12-20 10:00:00")?;
+        let snapshots = (0..22)
+            .map(|day| -> Result<_> {
+                let time = start.checked_add(Span::new().days(day))?;
+                let opts = &crate::SnapshotOptions::default().time(time);
+                Ok(SnapshotFile::from_options(opts)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let options = KeepOptions::default().keep_weekly(3);
+
+        let result = options.apply(snapshots, &parse_time("2027-01-10 12:00:00")?)?;
+
+        let kept: Vec<_> = result
+            .iter()
+            .filter(|snapshot| snapshot.keep)
+            .map(|snapshot| snapshot.snapshot.time.date().to_string())
+            .collect();
+        assert_eq!(kept, ["2027-01-10", "2027-01-03", "2026-12-27"]);
         Ok(())
     }
 

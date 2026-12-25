@@ -101,28 +101,6 @@ impl FromStr for Id {
 }
 
 impl Id {
-    /// Parse an `Id` from a hexadecimal string
-    ///
-    /// # Arguments
-    ///
-    /// * `s` - The hexadecimal string to parse
-    ///
-    /// # Errors
-    ///
-    /// * If the string is not a valid hexadecimal string
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use rustic_core::Id;
-    /// let id = Id::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
-    /// # assert_eq!(id.to_hex().as_str(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    /// ```
-    #[deprecated(note = "use FromStr::from_str instead")]
-    pub fn from_hex(s: &str) -> RusticResult<Self> {
-        s.parse()
-    }
-
     /// Parse ID ignoring (but logging) errors
     #[must_use]
     pub fn parse_some(name: &str, tpe: FileType) -> Option<Self> {
@@ -154,7 +132,7 @@ impl Id {
     /// ```
     /// use rustic_core::Id;
     ///
-    /// let id = Id::from_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef").unwrap();
+    /// let id: Id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".parse().unwrap();
     ///
     /// assert_eq!(id.to_hex().as_str(), "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
     /// ```
@@ -178,7 +156,7 @@ impl Id {
     /// ```
     /// use rustic_core::Id;
     ///
-    /// let id = Id::from_hex("0000000000000000000000000000000000000000000000000000000000000000").unwrap();
+    /// let id: Id = "0000000000000000000000000000000000000000000000000000000000000000".parse().unwrap();
     ///
     /// assert!(id.is_null());
     /// ```

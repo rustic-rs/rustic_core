@@ -124,6 +124,7 @@ impl<I: ReadGlobalIndex> Visitor for RepairState<'_, I> {
                     node.name += &self.opts.suffix;
                 } else if new_size != node.meta.size {
                     info!("file {}: corrected file size", node.name);
+                    file_changed = true;
                 }
                 node.content = Some(new_content);
                 node.meta.size = new_size;
@@ -246,9 +247,13 @@ pub(crate) fn repair_snapshots<S: IndexedFull>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::{
-        GlobalIndex,
-        binarysorted::{IndexCollector, IndexType},
+    use crate::{
+        blob::{BlobType, DataId},
+        index::{
+            GlobalIndex,
+            binarysorted::{IndexCollector, IndexType},
+        },
+        repofile::indexfile::IndexPack,
     };
 
     #[test]
@@ -273,6 +278,41 @@ mod tests {
                 assert_eq!(repaired_node.meta.size, 0);
             }
             _ => panic!("expected NodeAction::Node"),
+        }
+    }
+
+    #[test]
+    fn test_process_node_corrects_file_size() {
+        let blob = DataId::default();
+        let mut pack = IndexPack::default();
+        // an uncompressed blob with 10 bytes of data and 32 bytes of encryption overhead
+        pack.add(blob.into(), BlobType::Data, 0, 42, None);
+        let mut collector = IndexCollector::new(IndexType::Full);
+        collector.extend([pack]);
+
+        let opts = RepairSnapshotsOptions::default();
+        let index = GlobalIndex::new_from_index(collector.into_index());
+        let mut state = RepairState::new(&opts, &index);
+
+        let mut node = Node {
+            name: "file".to_string(),
+            node_type: NodeType::File,
+            content: Some(vec![blob]),
+            ..Default::default()
+        };
+        node.meta.size = 100;
+
+        // The first run corrects the size, the second one has nothing left to do.
+        for expect_changed in [true, false] {
+            let action = state.process_node(&PathBuf::new(), node, TreeId::default());
+            let NodeAction::Node(repaired_node, changed) = action else {
+                panic!("expected NodeAction::Node");
+            };
+            assert_eq!(changed, expect_changed);
+            assert_eq!(repaired_node.name, "file");
+            assert_eq!(repaired_node.content, Some(vec![blob]));
+            assert_eq!(repaired_node.meta.size, 10);
+            node = repaired_node;
         }
     }
 }
