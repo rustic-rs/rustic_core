@@ -201,6 +201,10 @@ pub struct CheckOptions {
         clap(long, default_value = "all", requires = "read_data")
     )]
     pub read_data_subset: ReadSubsetOption,
+
+    /// Also read the indexed packs the checked snapshots don't use, whose blobs a later backup may reuse
+    #[cfg_attr(feature = "clap", clap(long, requires = "read_data"))]
+    pub read_data_unused: bool,
 }
 
 /// Runs the `check` command
@@ -291,7 +295,7 @@ pub(crate) fn check_repository<S: Open>(
             .into_index()
             .into_iter()
             .filter(|p| !missing_packs.contains_key(&p.id))
-            .filter(|p| packs.contains(&p.id));
+            .filter(|p| opts.read_data_unused || packs.contains(&p.id));
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
         let packs = opts.read_data_subset.apply(packs);
@@ -621,7 +625,12 @@ fn check_trees<S: Open>(
     snap_trees: Vec<TreeId>,
     collector: &CheckResultsCollector,
 ) -> RusticResult<BTreeSet<PackId>> {
-    let mut packs = BTreeSet::new();
+    // no node names the root trees
+    let mut packs: BTreeSet<_> = snap_trees
+        .iter()
+        .filter_map(|id| index.get_tree(id))
+        .map(|entry| entry.pack)
+        .collect();
     let p = repo.progress_counter("checking trees...");
     let mut tree_streamer = TreeStreamerOnce::new(be, index, snap_trees, p)?;
     while let Some(item) = tree_streamer.next().transpose()? {

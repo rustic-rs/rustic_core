@@ -163,3 +163,230 @@ fn test_a_truncated_pack_a_server_answers_short_is_an_error() -> Result<()> {
     );
     Ok(())
 }
+
+/// An in-memory repository without a cache for the read-data tests: what opens it, backs up
+/// a folder into it with a client of its own, and damages its packs.
+struct ReadDataRepo {
+    be: std::sync::Arc<rustic_testing::backend::in_memory_backend::InMemoryBackend>,
+    backends: rustic_core::RepositoryBackends,
+    key: rustic_core::repofile::MasterKey,
+}
+
+impl ReadDataRepo {
+    fn new() -> Result<Self> {
+        use rustic_core::{
+            ConfigOptions, Credentials, KeyOptions, Repository, RepositoryBackends,
+            RepositoryOptions, repofile::MasterKey,
+        };
+        let be =
+            std::sync::Arc::new(rustic_testing::backend::in_memory_backend::InMemoryBackend::new());
+        let backends = RepositoryBackends::new(be.clone(), None);
+        let key = MasterKey::new();
+        let _ = Repository::new(&RepositoryOptions::default().no_cache(true), &backends)?.init(
+            &Credentials::Masterkey(key.clone()),
+            &KeyOptions::default(),
+            &ConfigOptions::default(),
+        )?;
+        Ok(Self { be, backends, key })
+    }
+
+    fn open(&self) -> Result<rustic_core::Repository<rustic_core::OpenStatus>> {
+        use rustic_core::{Credentials, Repository, RepositoryOptions};
+        Ok(
+            Repository::new(&RepositoryOptions::default().no_cache(true), &self.backends)?
+                .open(&Credentials::Masterkey(self.key.clone()))?,
+        )
+    }
+
+    /// Every pack of every index file.
+    fn index_packs(&self) -> Result<Vec<rustic_core::repofile::IndexPack>> {
+        let mut packs = Vec::new();
+        for file in self
+            .open()?
+            .stream_files::<rustic_core::repofile::IndexFile>()?
+        {
+            packs.extend(file?.1.packs);
+        }
+        Ok(packs)
+    }
+
+    /// The indexed packs of `tpe` that are not in `before`.
+    fn added(
+        &self,
+        before: &[rustic_core::repofile::IndexPack],
+        tpe: rustic_core::repofile::BlobType,
+    ) -> Result<Vec<rustic_core::repofile::IndexPack>> {
+        Ok(self
+            .index_packs()?
+            .into_iter()
+            .filter(|p| p.blob_type() == tpe && !before.iter().any(|b| b.id == p.id))
+            .collect())
+    }
+
+    /// Replaces a pack's bytes by what `change` makes of them, keeping its id.
+    fn rewrite(
+        &self,
+        pack: &rustic_core::repofile::IndexPack,
+        change: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<()> {
+        use rustic_core::{FileType, ReadBackend, WriteBackend};
+        let mut bytes = self.be.read_full(FileType::Pack, &pack.id)?.to_vec();
+        change(&mut bytes);
+        self.be.remove(FileType::Pack, &pack.id, false)?;
+        self.be
+            .write_bytes(FileType::Pack, &pack.id, false, bytes.into())?;
+        Ok(())
+    }
+
+    /// Flips the first byte of every blob of a pack.
+    fn damage_blobs(&self, pack: &rustic_core::repofile::IndexPack) -> Result<()> {
+        self.rewrite(pack, |bytes| {
+            for blob in &pack.blobs {
+                bytes[blob.location.offset as usize] ^= 0xff;
+            }
+        })
+    }
+}
+
+/// A folder holding `sub/file.bin` of 64 KiB, the bytes of `seed`.
+fn read_data_source(seed: u8) -> Result<tempfile::TempDir> {
+    let source = tempdir()?;
+    std::fs::create_dir(source.path().join("sub"))?;
+    let bytes: Vec<u8> = (0..65_536_u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13).to_le_bytes()[0] ^ seed)
+        .collect();
+    std::fs::write(source.path().join("sub/file.bin"), bytes)?;
+    Ok(source)
+}
+
+fn read_data_paths(source: &tempfile::TempDir) -> rustic_core::PathList {
+    rustic_core::PathList::from_iter(Some(source.path().to_path_buf()))
+}
+
+/// Asked for the unused packs, read data reads a pack no snapshot references: a forgotten, not
+/// yet pruned snapshot's data, which a later backup may reuse.
+#[test]
+fn test_check_reads_a_pack_no_snapshot_references() -> Result<()> {
+    use rustic_core::{BackupOptions, repofile::BlobType, repofile::SnapshotFile};
+    let repo = ReadDataRepo::new()?;
+    let (kept, forgotten) = (read_data_source(1)?, read_data_source(2)?);
+    let _ = repo.open()?.to_indexed_ids()?.backup(
+        &BackupOptions::default(),
+        &read_data_paths(&kept),
+        SnapshotFile::default(),
+    )?;
+    let before = repo.index_packs()?;
+    let snapshot = repo.open()?.to_indexed_ids()?.backup(
+        &BackupOptions::default(),
+        &read_data_paths(&forgotten),
+        SnapshotFile::default(),
+    )?;
+    let data = repo.added(&before, BlobType::Data)?;
+    assert_eq!(data.len(), 1);
+    repo.open()?.delete_snapshots(&[snapshot.id])?;
+    repo.damage_blobs(&data[0])?;
+
+    let opts = CheckOptions::default().read_data(true);
+    let id = data[0].id.to_hex().to_string();
+    let reported = format!("{:?}", repo.open()?.check(opts)?);
+    assert!(
+        !reported.contains(&id),
+        "a pack no snapshot references is read unasked: {reported}"
+    );
+    let reported = format!("{:?}", repo.open()?.check(opts.read_data_unused(true))?);
+    assert!(
+        reported.contains(&id),
+        "the damaged unreferenced pack is not reported: {reported}"
+    );
+    Ok(())
+}
+
+/// Asked for the unused packs, read data reads both copies of a blob two clients wrote at once, not only the one the
+/// index picks for a read.
+#[test]
+fn test_check_reads_both_copies_of_a_duplicate_blob() -> Result<()> {
+    use rustic_core::{BackupOptions, repofile::BlobType, repofile::SnapshotFile};
+    let repo = ReadDataRepo::new()?;
+    let source = read_data_source(1)?;
+    // both clients load the index before either backs up
+    let clients = [
+        repo.open()?.to_indexed_ids()?,
+        repo.open()?.to_indexed_ids()?,
+    ];
+    let before = repo.index_packs()?;
+    for client in clients {
+        let _ = client.backup(
+            &BackupOptions::default(),
+            &read_data_paths(&source),
+            SnapshotFile::default(),
+        )?;
+    }
+    let data = repo.added(&before, BlobType::Data)?;
+    assert_eq!(data.len(), 2, "both clients wrote the data blob");
+    for pack in &data {
+        repo.damage_blobs(pack)?;
+    }
+
+    let results = repo.open()?.check(
+        CheckOptions::default()
+            .read_data(true)
+            .read_data_unused(true),
+    )?;
+
+    let reported = format!("{results:?}");
+    for pack in &data {
+        assert!(
+            reported.contains(&pack.id.to_hex().to_string()),
+            "the damaged copy in {} is not reported: {reported}",
+            pack.id
+        );
+    }
+    Ok(())
+}
+
+/// Read data reads a pack holding only a snapshot's root tree, which no node names: its blob
+/// is intact, so only reading the whole pack finds its damaged header.
+#[test]
+fn test_check_reads_a_pack_holding_only_a_root_tree() -> Result<()> {
+    use rustic_core::{BackupOptions, repofile::BlobType, repofile::SnapshotFile};
+    let repo = ReadDataRepo::new()?;
+    let source = read_data_source(1)?;
+    std::fs::write(source.path().join("top.txt"), b"one")?;
+    // the source is the snapshot's root, so a change at its top writes the root tree alone
+    let opts = BackupOptions::default().as_path(std::path::PathBuf::from("/"));
+    let _ = repo.open()?.to_indexed_ids()?.backup(
+        &opts,
+        &read_data_paths(&source),
+        SnapshotFile::default(),
+    )?;
+    std::fs::write(source.path().join("top.txt"), b"two")?;
+    let before = repo.index_packs()?;
+    let second = repo.open()?.to_indexed_ids()?.backup(
+        &opts,
+        &read_data_paths(&source),
+        SnapshotFile::default(),
+    )?;
+    let trees = repo.added(&before, BlobType::Tree)?;
+    assert_eq!(trees.len(), 1);
+    let blobs: Vec<_> = trees[0].blobs.iter().map(|b| *b.id).collect();
+    assert_eq!(
+        blobs,
+        vec![*second.tree],
+        "the pack holds the root tree alone"
+    );
+    repo.rewrite(&trees[0], |bytes| {
+        let at = bytes.len() - 5;
+        bytes[at] ^= 0xff;
+    })?;
+
+    let results = repo
+        .open()?
+        .check(CheckOptions::default().read_data(true))?;
+
+    let reported = format!("{results:?}");
+    assert!(
+        reported.contains(&trees[0].id.to_hex().to_string()),
+        "the root tree's pack with a damaged header is not reported: {reported}"
+    );
+    Ok(())
+}
