@@ -4,15 +4,18 @@ use std::{
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
-    thread::sleep,
-    time::Duration,
 };
 
+#[cfg(windows)]
+use std::time::Duration;
+
+#[cfg(windows)]
+use backon::{BlockingRetryableWithContext, ExponentialBuilder};
 use bytes::Bytes;
 use dirs::cache_dir;
 use lockable::LockPool;
 use log::{trace, warn};
-use tempfile::{NamedTempFile, PersistError};
+use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
 use crate::{
@@ -606,13 +609,14 @@ impl Cache {
 
         // rename temporary file to real file
         let filename = self.path(tpe, id);
+        let filename_tmp = file.path().to_path_buf();
         persist_replacing(file, &filename).map_err(|err| {
             RusticError::with_source(
                 ErrorKind::InputOutput,
                 "Failed to move `{path_tmp}` to `{path}`",
-                err.error,
+                err,
             )
-            .attach_context("path_tmp", err.file.path().display().to_string())
+            .attach_context("path_tmp", filename_tmp.display().to_string())
             .attach_context("path", filename.display().to_string())
             .ask_report()
         })?;
@@ -648,30 +652,51 @@ impl Cache {
     }
 }
 
-const REPLACE_RETRY_DELAYS_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+#[cfg(windows)]
+mod constants {
+    use super::Duration;
 
-fn persist_replacing(mut file: NamedTempFile, target: &Path) -> Result<(), PersistError> {
-    for delay in REPLACE_RETRY_DELAYS_MS {
-        match file.persist(target) {
-            Err(err) if is_concurrent_replace(&err.error) => {
-                file = err.file;
-                sleep(Duration::from_millis(delay));
-            }
-            result => return result.map(drop),
-        }
-    }
-    file.persist(target).map(drop)
+    pub(super) const REPLACE_INITIAL_DELAY: Duration = Duration::from_millis(1);
+    pub(super) const REPLACE_MAX_RETRIES: usize = 8;
 }
 
+#[cfg(not(windows))]
+fn persist_replacing(file: NamedTempFile, target: &Path) -> io::Result<()> {
+    _ = file.persist(target)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn persist_replacing(file: NamedTempFile, target: &Path) -> io::Result<()> {
+    let backoff = ExponentialBuilder::default()
+        .with_min_delay(constants::REPLACE_INITIAL_DELAY)
+        .with_max_times(constants::REPLACE_MAX_RETRIES);
+
+    let persist = |file: Option<NamedTempFile>| {
+        let file = file.expect("a failed persist should give the file back");
+        match file.persist(target) {
+            Ok(_) => (None, Ok(())),
+            Err(err) => (Some(err.file), Err(err.error)),
+        }
+    };
+
+    let (_, result) = persist
+        .retry(backoff)
+        .context(Some(file))
+        .when(is_concurrent_replace)
+        .call();
+    result
+}
+
+#[cfg(windows)]
 fn is_concurrent_replace(err: &io::Error) -> bool {
     const ERROR_ACCESS_DENIED: i32 = 5;
     const ERROR_SHARING_VIOLATION: i32 = 32;
 
-    cfg!(windows)
-        && matches!(
-            err.raw_os_error(),
-            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
-        )
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
 }
 
 #[cfg(test)]
