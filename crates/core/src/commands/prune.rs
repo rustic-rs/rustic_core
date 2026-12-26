@@ -300,6 +300,9 @@ pub struct SizeStats {
     pub repack: u64,
     /// Number of blobs to remove after repacking
     pub repackrm: u64,
+    /// Number of unused blobs in packs an earlier prune marked for deletion,
+    /// which this prune deletes or keeps marked
+    pub marked_delete: u64,
 }
 
 impl SizeStats {
@@ -314,8 +317,11 @@ impl SizeStats {
     }
 
     /// Returns the total number of unused blobs after pruning
+    ///
+    /// Unused blobs in packs an earlier prune marked for deletion do not
+    /// count: such a pack is deleted by this prune or by a later one.
     pub const fn unused_after_prune(&self) -> u64 {
-        self.unused - self.remove - self.repackrm
+        self.unused - self.remove - self.marked_delete - self.repackrm
     }
 }
 
@@ -497,8 +503,16 @@ impl PrunePack {
             PackToDo::Delete => {
                 stats.packs_to_delete.remove += 1;
                 stats.size_to_delete.remove += u64::from(self.size);
+                stats.blobs[tpe].marked_delete += u64::from(pi.unused_blobs);
+                stats.size[tpe].marked_delete += u64::from(pi.unused_size);
             }
-            PackToDo::KeepMarkedDelete | PackToDo::KeepMarkedRecover => {
+            PackToDo::KeepMarkedDelete => {
+                stats.packs_to_delete.keep += 1;
+                stats.size_to_delete.keep += u64::from(self.size);
+                stats.blobs[tpe].marked_delete += u64::from(pi.unused_blobs);
+                stats.size[tpe].marked_delete += u64::from(pi.unused_size);
+            }
+            PackToDo::KeepMarkedRecover => {
                 stats.packs_to_delete.keep += 1;
                 stats.size_to_delete.keep += u64::from(self.size);
             }
@@ -1547,6 +1561,107 @@ mod tests {
     use super::*;
     use crate::backend::node::Node;
     use crate::id::Id;
+
+    /// The time a test pack was marked, relative to now.
+    #[derive(Clone, Copy)]
+    enum Marked {
+        /// Inside `keep_marked`: the pack stays marked.
+        InsideWindow,
+        /// Past `keep_marked`: the pack is deleted.
+        PastWindow,
+    }
+
+    /// A data pack holding blobs of the given lengths.
+    fn data_pack(lengths: &[u32]) -> IndexPack {
+        let mut pack = IndexPack {
+            id: PackId::from(Id::random()),
+            ..Default::default()
+        };
+        let mut offset = 0;
+        for &length in lengths {
+            pack.add(
+                BlobId::from(Id::random()),
+                BlobType::Data,
+                offset,
+                length,
+                None,
+            );
+            offset += length;
+        }
+        pack
+    }
+
+    /// Plans a prune of `partly_used` packs, each holding a used blob of
+    /// 900 kB and an unused one of 10 kB, beside `marked` packs an earlier
+    /// prune marked for deletion, each holding 1 MB of unused blobs.
+    fn plan(partly_used: usize, marked: usize, when: Marked) -> PrunePlan {
+        let mut index = IndexFile::default();
+        let mut used_ids = UsedBlobs::default();
+        for _ in 0..partly_used {
+            let pack = data_pack(&[900_000, 10_000]);
+            _ = used_ids[BlobType::Data].insert(pack.blobs[0].id, 0);
+            index.add(pack);
+        }
+        let marked_at = match when {
+            Marked::InsideWindow => Timestamp::now() - Span::new().hours(1),
+            Marked::PastWindow => Timestamp::now() - Span::new().hours(48),
+        };
+        for _ in 0..marked {
+            let mut pack = data_pack(&[500_000, 500_000]);
+            pack.mark = IndexMarkType::Delete;
+            pack.time = Some(marked_at);
+            index.add(pack);
+        }
+        let existing_packs = index
+            .clone()
+            .all_packs()
+            .map(|pack| (pack.id, pack.pack_size()))
+            .collect();
+        let mut plan = PrunePlan::new(
+            used_ids,
+            existing_packs,
+            vec![(IndexId::from(Id::random()), index)],
+            // restic's bound: repacking unlimited
+            PruneOptions::default().max_repack(LimitOption::Unlimited),
+            BlobTypeMap::from_fn(|_| PackSizer::fixed(4 * 1024 * 1024)),
+        );
+        plan.count_used_blobs();
+        plan.check().unwrap();
+        plan.decide_packs();
+        plan.decide_repack();
+        plan.check_existing_packs().unwrap();
+        plan
+    }
+
+    #[test]
+    fn packs_marked_inside_the_window_do_not_count_as_unused_after_prune() {
+        let without = plan(10, 0, Marked::InsideWindow);
+        let with = plan(10, 2, Marked::InsideWindow);
+
+        assert_eq!(without.stats.packs.repack, 0);
+        assert_eq!(with.stats.packs_to_delete.keep, 2);
+        assert_eq!(with.stats.packs.repack, without.stats.packs.repack);
+        assert_eq!(
+            with.stats.size_sum().unused_after_prune(),
+            without.stats.size_sum().unused_after_prune()
+        );
+        assert_eq!(with.stats.size_sum().marked_delete, 2_000_000);
+    }
+
+    #[test]
+    fn packs_marked_past_the_window_do_not_count_as_unused_after_prune() {
+        let without = plan(10, 0, Marked::PastWindow);
+        let with = plan(10, 2, Marked::PastWindow);
+
+        assert_eq!(without.stats.packs.repack, 0);
+        assert_eq!(with.stats.packs_to_delete.remove, 2);
+        assert_eq!(with.stats.packs.repack, without.stats.packs.repack);
+        assert_eq!(
+            with.stats.size_sum().unused_after_prune(),
+            without.stats.size_sum().unused_after_prune()
+        );
+        assert_eq!(with.stats.size_sum().marked_delete, 2_000_000);
+    }
 
     #[test]
     fn ensure_mark_ordering() {
