@@ -97,10 +97,12 @@ pub(crate) struct TypeIndexCollector {
 pub struct IndexCollector(BlobTypeMap<TypeIndexCollector>);
 
 #[derive(Debug)]
-pub struct PackIndexes {
-    c: Index,
+pub struct PackIndexIterator {
+    packs: Vec<PackId>,
+    entries: EntriesVariants,
     tpe: BlobType,
-    idx: BlobTypeMap<(u32, usize)>,
+    pack_idx: u32,
+    idx: usize,
 }
 
 #[derive(Debug)]
@@ -110,6 +112,33 @@ pub(crate) struct TypeIndex {
     marked_packs: Vec<PackId>,
     marked_entries: EntriesVariants,
     total_size: u64,
+}
+
+impl TypeIndex {
+    fn packs_and_entries_into_pack_iter(
+        packs: Vec<PackId>,
+        mut entries: EntriesVariants,
+        tpe: BlobType,
+    ) -> PackIndexIterator {
+        // sort entries by pack
+        if let EntriesVariants::FullEntries(entries) = &mut entries {
+            entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
+        }
+        PackIndexIterator {
+            packs,
+            entries,
+            tpe,
+            idx: 0,
+            pack_idx: 0,
+        }
+    }
+
+    // turn this TypeIndex into an iterator yielding IndexPacks.
+    fn into_pack_iter(self, tpe: BlobType) -> impl Iterator<Item = IndexPack> {
+        Self::packs_and_entries_into_pack_iter(self.packs, self.entries, tpe).chain(
+            Self::packs_and_entries_into_pack_iter(self.marked_packs, self.marked_entries, tpe),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -131,6 +160,13 @@ impl Index {
                 i
             }
         }))
+    }
+
+    // Turns Collector into an iterator yielding PackIndex
+    pub fn into_pack_iter(self) -> impl Iterator<Item = IndexPack> {
+        self.0
+            .into_iter()
+            .flat_map(|(tpe, tc)| tc.into_pack_iter(tpe))
     }
 }
 
@@ -206,68 +242,34 @@ impl Extend<IndexPack> for IndexCollector {
     }
 }
 
-impl Iterator for PackIndexes {
+impl Iterator for PackIndexIterator {
     type Item = IndexPack;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (pack_idx, idx) = loop {
-            let (pack_idx, idx) = &mut self.idx[self.tpe];
-            let pack_count = u32::try_from(self.c.0[self.tpe].packs.len())
-                .expect("pack count should fit into u32");
-            if *pack_idx >= pack_count {
-                if self.tpe == BlobType::Data {
-                    return None;
-                }
-                self.tpe = BlobType::Data;
-            } else {
-                break (pack_idx, idx);
-            }
-        };
+        let pack_count = u32::try_from(self.packs.len()).expect("pack count should fit into u32");
+        if self.pack_idx >= pack_count {
+            return None;
+        }
 
         let mut pack = IndexPack {
-            id: self.c.0[self.tpe].packs[*pack_idx as usize],
+            id: self.packs[self.pack_idx as usize],
             ..Default::default()
         };
 
-        if let EntriesVariants::FullEntries(entries) = &self.c.0[self.tpe].entries {
-            while *idx < entries.len() && entries[*idx].pack_idx == *pack_idx {
-                let entry = &entries[*idx];
+        if let EntriesVariants::FullEntries(entries) = &self.entries {
+            while self.idx < entries.len() && entries[self.idx].pack_idx == self.pack_idx {
+                let entry = &entries[self.idx];
                 pack.blobs.push(IndexBlob {
                     id: entry.id,
                     tpe: self.tpe,
                     location: entry.location,
                 });
-                *idx += 1;
+                self.idx += 1;
             }
         }
-        *pack_idx += 1;
+        self.pack_idx += 1;
 
         Some(pack)
-    }
-}
-
-impl IntoIterator for Index {
-    type Item = IndexPack;
-    type IntoIter = PackIndexes;
-
-    // Turns Collector into an iterator yielding PackIndex by sorting the entries by pack.
-    fn into_iter(mut self) -> Self::IntoIter {
-        for tc in self.0.values_mut() {
-            if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-            }
-        }
-        PackIndexes {
-            c: Self(self.0.map(|_, mut tc| {
-                if let EntriesVariants::FullEntries(entries) = &mut tc.entries {
-                    entries.par_sort_unstable_by(|e1, e2| e1.pack_idx.cmp(&e2.pack_idx));
-                }
-
-                tc
-            })),
-            tpe: BlobType::Tree,
-            idx: BlobTypeMap::default(),
-        }
     }
 }
 
@@ -388,8 +390,13 @@ mod tests {
             Some("3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc".parse()?)
         );
 
-        let iterated: Vec<_> = index.into_iter().map(|p| p.id).collect();
-        assert_eq!(iterated, vec![live_pack]);
+        let iterated: Vec<_> = index.into_pack_iter().map(|p| p.id).collect();
+        let packs: [PackId; _] = [
+            "8431a27d38dd7d192dc37abd43a85d6dc4298de72fc8f583c5d7cdd09fa47274".parse()?,
+            "217f145b63fbc10267f5a686186689ea3389bed0d6a54b50ffc84d71f99eb7fa".parse()?,
+            "3b25ec6d16401c31099c259311562160b1b5efbcf70bd69d0463104d3b8148fc".parse()?,
+        ];
+        assert_eq!(iterated, packs);
         Ok(())
     }
 
