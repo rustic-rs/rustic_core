@@ -260,8 +260,7 @@ pub(crate) fn check_repository<S: Open>(
         }
     }
 
-    let (index_collector, missing_packs, marked_packs) =
-        check_packs(repo, be, hot_be.as_ref(), &collector)?;
+    let (index_collector, missing_packs) = check_packs(repo, be, hot_be.as_ref(), &collector)?;
 
     if let Some(cache) = &cache {
         let p = repo.progress_spinner("cleaning up packs from cache...");
@@ -287,22 +286,23 @@ pub(crate) fn check_repository<S: Open>(
 
     let index_be = GlobalIndex::new_from_index(index_collector.into_index());
 
-    let packs = check_trees(repo, be, &index_be, trees, &collector)
+    let mut packs = check_trees(repo, be, &index_be, trees, &collector)
         .map_err(|err| collector.add_error(CheckError::ErrorCheckingTrees { source: err }))
         .unwrap_or_default();
 
     if opts.read_data {
-        let mut read = BTreeSet::new();
-        // iterating the index yields its unmarked packs only
+        let mut read_packs = BTreeSet::new(); // only used with opts.read_data_unused
         let packs = index_be
             .into_index()
-            .into_iter()
-            .chain(marked_packs)
+            .into_pack_iter()
+            // don't read missing packs
             .filter(|p| !missing_packs.contains_key(&p.id))
-            // prune marks a pack no index names with an entry without blobs, which nothing can read
-            .filter(|p| !p.blobs.is_empty())
-            .filter(|p| opts.read_data_unused || packs.contains(&p.id))
-            .filter(|p| read.insert(p.id)); // reads a pack listed twice once
+            // only read relevant packs
+            // a pack listed multiple times is only read once by either using `read_packs` or by removing from `packs`
+            .filter(|p| {
+                (opts.read_data_unused && !p.blobs.is_empty() && read_packs.insert(p.id))
+                    || packs.remove(&p.id)
+            });
 
         debug!("using read-data-subset {:?}", opts.read_data_subset);
         let packs = opts.read_data_subset.apply(packs);
@@ -463,17 +463,15 @@ fn check_packs<S: Open>(
     be: &impl DecryptReadBackend,
     hot_be: Option<&impl ReadBackend>,
     collector: &CheckResultsCollector,
-) -> RusticResult<(IndexCollector, IndexPacks, Vec<IndexPack>)> {
+) -> RusticResult<(IndexCollector, IndexPacks)> {
     let mut packs = BTreeMap::new();
     let mut tree_packs = BTreeMap::new();
     let mut index_collector = IndexCollector::new(IndexType::Full);
-    let mut marked = Vec::new();
 
     let p = repo.progress_counter("reading index...");
     for index in be.stream_all::<IndexFile>(&p)? {
         let index = index?.1;
         index_collector.extend(index.clone().all_packs());
-        marked.extend(index.clone().all_packs().filter(IndexPack::has_mark));
         for p in index.all_packs() {
             let check_time = p.has_mark(); // Check if time is set for packs marked to delete
             let blob_type = p.blob_type();
@@ -527,7 +525,7 @@ fn check_packs<S: Open>(
     check_packs_list(be, &mut packs, collector)?;
     p.finish();
 
-    Ok((index_collector, packs, marked))
+    Ok((index_collector, packs))
 }
 
 // TODO: Add documentation
