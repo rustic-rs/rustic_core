@@ -51,7 +51,7 @@ rest = [
   "dep:tokio",
   "tokio/rt-multi-thread",
 ]
-rclone = ["rest", "dep:rand", "dep:semver"]
+rclone = ["rest", "dep:semver"]
 # TLS backend used by the `reqwest` based backends (`opendal`, `rest`,
 # `rclone`).  Enable exactly one of these.
 tls-rustls = [
@@ -87,6 +87,7 @@ log = { workspace = true }
 bytes = { workspace = true }
 derive_setters = "0.1.9"
 jiff = { version = "1", features = ["std"] }
+rand = "0.10.0"
 strum = { version = "0.28.0", features = ["derive"] }
 
 # general / backend choosing
@@ -113,7 +114,6 @@ backon = { version = "1.6.0", optional = true }
 futures-util = { version = "0.3.34", default-features = false, optional = true }
 
 # rclone backend
-rand = { version = "0.10.0", optional = true }
 semver = { version = "1.0.27", optional = true }
 
 # opendal backend
@@ -128,6 +128,9 @@ opendal-http-transport-reqwest = { version = "0.60.0", optional = true, default-
 opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
+# local backend
+backon = "1.6.0"
+
 # opendal backend (see above for `default-features = false`)
 opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
 
