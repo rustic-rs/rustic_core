@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.0](https://github.com/rustic-rs/rustic_core/compare/rustic_backend-v0.8.0...rustic_backend-v0.9.0) - 2026-12-26
+
+### Added
+
+- *(backend)* make the TLS backend selectable (tls-rustls / tls-native) ([#698](https://github.com/rustic-rs/rustic_core/pull/698))
+
+### Fixed
+
+- *(backend)* give each local write a temporary file of its own ([#745](https://github.com/rustic-rs/rustic_core/pull/745))
+- *(backend)* fail a REST request whose answer is no success ([#723](https://github.com/rustic-rs/rustic_core/pull/723))
+- *(backend)* fail a listing that could not be read whole ([#718](https://github.com/rustic-rs/rustic_core/pull/718))
+- *(backend)* send Content-Length on REST writes, don't retry 507 ([#660](https://github.com/rustic-rs/rustic_core/pull/660))
+
+### Other
+
+- [**breaking**] fix clippy lints and remove deprecated methods ([#751](https://github.com/rustic-rs/rustic_core/pull/751))
+- [**breaking**] update MSRV ([#748](https://github.com/rustic-rs/rustic_core/pull/748))
+- update opendal and jiff and others ([#695](https://github.com/rustic-rs/rustic_core/pull/695))
+
 ## [0.8.0](https://github.com/rustic-rs/rustic_core/compare/rustic_backend-v0.7.0...rustic_backend-v0.8.0) - 2026-11-17
 
 ### Added

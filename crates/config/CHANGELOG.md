@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [unreleased]
 
+## [0.3.0](https://github.com/rustic-rs/rustic_core/compare/rustic_config-v0.2.5...rustic_config-v0.3.0) - 2026-12-26
+
+### Other
+
+- [**breaking**] update MSRV ([#748](https://github.com/rustic-rs/rustic_core/pull/748))
+
 ## [0.2.5](https://github.com/rustic-rs/rustic_core/compare/rustic_config-v0.2.4...rustic_config-v0.2.5) - 2026-08-16
 
 ### Other
