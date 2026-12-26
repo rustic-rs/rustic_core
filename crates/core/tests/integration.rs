@@ -30,6 +30,7 @@ mod integration {
     mod chunker;
     mod copy;
     mod dump;
+    mod duplicate_blobs;
     mod find;
     mod hotcold;
     mod key;
