@@ -1743,7 +1743,7 @@ impl<S: IndexedIds> Repository<S> {
         <R as ReadSource>::Open: Send,
         <R as ReadSource>::Iter: Send,
     {
-        commands::backup::archive(self, opts, src, snap, backup_paths)
+        commands::backup::archive(self, opts, src, snap, backup_paths, || Ok(()))
     }
 }
 

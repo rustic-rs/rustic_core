@@ -125,12 +125,16 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
     /// * `as_path` - The path to archive the backup as.
     /// * `skip_identical_parent` - skip saving of snapshot if tree is identical to parent tree.
     /// * `p` - The progress bar.
+    /// * `finish_source` - Called once the source is read and before the snapshot is saved.
+    ///   If it fails, no snapshot is saved.
     ///
     /// # Errors
     ///
+    /// * If `finish_source` fails.
     /// * If sending the message to the raw packer fails.
     /// * If the index file could not be serialized.
     /// * If the time is not in the range of `Local::now()`.
+    #[allow(clippy::too_many_arguments)]
     pub fn archive<R>(
         mut self,
         src: &R,
@@ -139,6 +143,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         skip_identical_parent: bool,
         no_scan: bool,
         p: &Progress,
+        finish_source: impl FnOnce() -> RusticResult<()>,
     ) -> RusticResult<SnapshotFile>
     where
         R: ReadSource + 'static,
@@ -226,6 +231,8 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Archiver<'a, BE, I> {
         self.snap.tree = id;
 
         self.indexer.write().unwrap().finalize()?;
+
+        finish_source()?;
 
         summary.finalize(&self.snap.time);
         self.snap.summary = Some(summary);

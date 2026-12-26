@@ -53,14 +53,14 @@ impl ChildStdoutSource {
         })
     }
 
-    /// Finishes the `ChildSource`
+    /// Waits for the command and checks its exit status
     ///
     /// # Errors
     /// - if handling of the return code leads to an error
     ///
     /// # Panics
     /// - if the lock for the process cannot be obtained (should not happen)
-    pub fn finish(self) -> RusticResult<()> {
+    pub fn finish(&self) -> RusticResult<()> {
         let status = self.process.lock().unwrap().wait();
         self.command
             .on_failure()
