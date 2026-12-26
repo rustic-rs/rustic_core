@@ -4,7 +4,7 @@ use zstd::decode_all;
 use crate::{
     backend::{
         BytesList, FileType, ReadBackend, WriteBackend,
-        decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend},
+        decrypt::{DecryptFullBackend, DecryptReadBackend, DecryptWriteBackend, verify_file_id},
     },
     error::{ErrorKind, RusticError, RusticResult},
     id::Id,
@@ -56,7 +56,9 @@ impl<BE: DecryptFullBackend> DecryptReadBackend for DryRunBackend<BE> {
     ///
     /// The data read.
     fn read_encrypted_full(&self, tpe: FileType, id: &Id) -> RusticResult<Bytes> {
-        let decrypted = self.decrypt(&self.read_full(tpe, id)?)?;
+        let data = self.read_full(tpe, id)?;
+        verify_file_id(tpe, id, &data)?;
+        let decrypted = self.decrypt(&data)?;
         Ok(match decrypted.first() {
             Some(b'{' | b'[') => decrypted, // not compressed
             Some(2) => decode_all(&decrypted[1..])

@@ -63,7 +63,7 @@ use crate::{
     repofile::{
         ConfigFile, KeyId, PathList, RepoFile, RepoId, SnapshotFile, SnapshotSummary, Tree,
         configfile::ConfigId,
-        keyfile::{MasterKey, find_key_in_backend},
+        keyfile::{MasterKey, find_key_in_backend, key_from_backend},
         snapshotfile::SnapshotId,
     },
     repository::{
@@ -432,8 +432,30 @@ impl<S> Repository<S> {
             self.warm_up_wait(std::iter::once(config_id))?;
             self.be_cold.clone()
         };
-        let dbe = DecryptBackend::new(be, key);
-        let mut config: ConfigFile = dbe.get_file(&config_id)?;
+        let dbe = DecryptBackend::new(be.clone(), key);
+        let (key, key_id, mut config) = match dbe.get_file::<ConfigFile>(&config_id) {
+            Ok(config) => (key, key_id, config),
+            Err(err) => {
+                // Another key file may unwrap with the same password but hold another master key,
+                // e.g. one left by an interrupted `init`. Try the remaining key files before failing.
+                let Credentials::Password(password) = credentials else {
+                    return Err(err);
+                };
+                be.list(FileType::Key)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(KeyId::from)
+                    .filter(|id| Some(*id) != key_id)
+                    .find_map(|id| {
+                        let key = key_from_backend(&be, &id, password).ok()?;
+                        let config = DecryptBackend::new(be.clone(), key)
+                            .get_file::<ConfigFile>(&config_id)
+                            .ok()?;
+                        Some((key, Some(id), config))
+                    })
+                    .ok_or(err)?
+            }
+        };
         if !use_hot && self.be_hot.is_some() {
             config.is_hot = Some(true);
         }
