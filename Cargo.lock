@@ -4652,7 +4652,7 @@ dependencies = [
 
 [[package]]
 name = "rustic_backend"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -4693,11 +4693,11 @@ checksum = "fbcebf2228827bc4b61cb54dfd84cf43aacf06ca2dfe4c014b136a0e32b876e2"
 
 [[package]]
 name = "rustic_config"
-version = "0.2.5"
+version = "0.3.0"
 
 [[package]]
 name = "rustic_core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "aes256ctr_poly1305aes",
  "anyhow",
