@@ -36,6 +36,7 @@ mod integration {
     mod lock_free;
     mod ls;
     mod missing_parent_tree;
+    mod path_errors;
     mod prune;
     mod repair_index;
     mod repair_snapshots;
