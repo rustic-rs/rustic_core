@@ -7,7 +7,7 @@ All notable changes to this project will be documented in this file.
 ### Added
 
 - *(check)* add an option to read the packs no snapshot uses ([#742](https://github.com/rustic-rs/rustic_core/pull/742))
-- make prune more resistent in combination with pre-0.14 prunes ([#664](https://github.com/rustic-rs/rustic_core/pull/664))
+- make prune more resistant in combination with pre-0.14 prunes ([#664](https://github.com/rustic-rs/rustic_core/pull/664))
 
 ### Fixed
 
@@ -42,7 +42,7 @@ All notable changes to this project will be documented in this file.
 - *(prune)* write the delete marks for unindexed packs when no index file is rewritten ([#669](https://github.com/rustic-rs/rustic_core/pull/669))
 - *(restore)* return errors from restoring file contents instead of panicking ([#603](https://github.com/rustic-rs/rustic_core/pull/603))
 - *(packer)* join the pack writer threads before finalize returns and on drop ([#672](https://github.com/rustic-rs/rustic_core/pull/672))
-- relativate additional-pack warning ([#680](https://github.com/rustic-rs/rustic_core/pull/680))
+- relativize additional-pack warning ([#680](https://github.com/rustic-rs/rustic_core/pull/680))
 - *(restore)* don't set permissions through a symlink that stands in for another node ([#650](https://github.com/rustic-rs/rustic_core/pull/650))
 
 ### Other
