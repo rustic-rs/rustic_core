@@ -223,25 +223,12 @@ impl RcloneBackend {
 
         let mut rest_url = match options.get("rest-url") {
             None => {
+                let mut buf = Vec::new();
+                let mut last_line = String::new();
                 loop {
-                    if let Some(status) = child.try_wait().map_err(|err|
-                        RusticError::with_source(
-                            ErrorKind::ExternalCommand,
-                            "Experienced an error while running rclone. Please check if rclone is installed and working correctly.",
-                            err
-                        )
-                    )? {
-                        return Err(
-                            RusticError::new(
-                                ErrorKind::ExternalCommand,
-                                "rclone exited before it could start the REST server: `{exit_status}`. Please check the exit status for more information.",
-                            ).attach_context("exit_status", status.to_string())
-                        );
-                    }
-                    let mut line = String::new();
-
-                    _ = stderr
-                        .read_line(&mut line)
+                    buf.clear();
+                    let len = stderr
+                        .read_until(b'\n', &mut buf)
                         .map_err(|err|
                             RusticError::with_source(
                                 ErrorKind::InputOutput,
@@ -250,16 +237,35 @@ impl RcloneBackend {
                             )
                         )?;
 
-                    match line.find(constants::SEARCHSTRING) {
-                        Some(result) => {
-                            if let Some(url) = line.get(result + constants::SEARCHSTRING.len()..) {
-                                // rclone > 1.61 adds brackets around the url, so remove those
-                                let brackets: &[_] = &['[', ']'];
-                                break url.trim_end().trim_matches(brackets).to_string();
-                            }
+                    // check the exit status only at EOF, so no output of an exited rclone is lost
+                    if len == 0 {
+                        let status = child.wait().map_err(|err|
+                            RusticError::with_source(
+                                ErrorKind::ExternalCommand,
+                                "Experienced an error while running rclone. Please check if rclone is installed and working correctly.",
+                                err
+                            )
+                        )?;
+                        return Err(
+                            RusticError::new(
+                                ErrorKind::ExternalCommand,
+                                "rclone exited before it could start the REST server: `{exit_status}`. Last output: `{rclone_output}`.",
+                            )
+                            .attach_context("exit_status", status.to_string())
+                            .attach_context("rclone_output", last_line)
+                        );
+                    }
+                    let line = String::from_utf8_lossy(&buf);
+
+                    if let Some(result) = line.find(constants::SEARCHSTRING) {
+                        if let Some(url) = line.get(result + constants::SEARCHSTRING.len()..) {
+                            // rclone > 1.61 adds brackets around the url, so remove those
+                            let brackets: &[_] = &['[', ']'];
+                            break url.trim_end().trim_matches(brackets).to_string();
                         }
-                        None if !line.is_empty() => info!("rclone output: {line}"),
-                        _ => {}
+                    } else {
+                        info!("rclone output: {line}");
+                        last_line = line.trim_end().to_string();
                     }
                 }
             }
@@ -281,14 +287,10 @@ impl RcloneBackend {
         let rest = RestBackend::new(rest_url, options)?;
 
         let handle = Some(std::thread::spawn(move || {
-            loop {
-                let mut line = String::new();
-                if stderr.read_line(&mut line).unwrap() == 0 {
-                    break;
-                }
-                if !line.is_empty() {
-                    info!("rclone output: {line}");
-                }
+            let mut buf = Vec::new();
+            while stderr.read_until(b'\n', &mut buf).is_ok_and(|len| len > 0) {
+                info!("rclone output: {}", String::from_utf8_lossy(&buf));
+                buf.clear();
             }
         }));
 
@@ -418,5 +420,26 @@ mod tests {
     #[case(b"rclone v1.51.3-beta\n- os/arch: linux/amd64\n- go version: go1.14.4\n")]
     fn test_check_clone_version_fails(#[case] rclone_version_output: &[u8]) {
         assert!(check_clone_version(rclone_version_output).is_err());
+    }
+
+    #[cfg(unix)]
+    fn new_with_command(command: &str) -> RusticResult<RcloneBackend> {
+        let options = BTreeMap::from([("rclone-command".to_string(), command.to_string())]);
+        RcloneBackend::new("remote:repo", options)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_output_of_exited_rclone_is_not_lost() {
+        let error = new_with_command(r#"sh -c 'echo first >&2; echo "the reason" >&2; exit 1' sh"#)
+            .unwrap_err();
+        assert!(error.to_string().contains("the reason"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_non_utf8_output() {
+        let command = r#"sh -c 'printf "\\377\n" >&2; echo "Serving restic REST API on http://127.0.0.1:1/" >&2; exec sleep 5' sh"#;
+        assert!(new_with_command(command).is_ok());
     }
 }
