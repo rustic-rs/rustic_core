@@ -254,25 +254,16 @@ impl OpenDALBackend {
             ..Default::default()
         };
         // openDAL lister may entries in random order; hence we collect and sort them here.
-        // This also allows to handle listing errors directly
+        // This also allows to handle listing errors directly: the lister stops at the first error, so
+        // the entries before it are not the complete source.
         let mut entries: Vec<_> = self
             .operator
             .lister_options("", list_options)
-            .map_err(|err| {
-                RusticError::with_source(ErrorKind::Backend, "Error listong openDAL source.", err)
-            })?
-            .filter_map(|entry| {
-                // Ignore not needed root path
-                if let Ok(e) = &entry
-                    && e.path() == "/"
-                {
-                    return None;
-                }
-                entry
-                    .inspect_err(|err| warn!("ignoring error on openDAL entry: {err}"))
-                    .ok()
-            })
-            .collect();
+            .map_err(source_listing_error)?
+            // Ignore not needed root path
+            .filter(|entry| !matches!(entry, Ok(e) if e.path() == "/"))
+            .collect::<Result<_, _>>()
+            .map_err(source_listing_error)?;
         entries.sort_unstable_by(|e1, e2| e1.path().cmp(e2.path()));
 
         if !excludes.is_empty() {
@@ -308,6 +299,10 @@ impl OpenDALBackend {
             be: Arc::new(self),
         })
     }
+}
+
+fn source_listing_error(err: opendal::Error) -> Box<RusticError> {
+    RusticError::with_source(ErrorKind::Backend, "Error listing openDAL source.", err)
 }
 
 /// One entry of a listing: `None` where it is not there, and the error
@@ -737,7 +732,7 @@ mod tests {
     use anyhow::Result;
     use rstest::rstest;
     use serde::Deserialize;
-    use std::{error::Error, fs, path::PathBuf};
+    use std::{error::Error, fs, net::TcpListener, path::PathBuf};
 
     #[rstest]
     #[case("10kB,10MB", Throttle{bandwidth:10_000, burst:10_000_000})]
@@ -787,6 +782,28 @@ mod tests {
         );
         assert!(not_found.is_none());
         assert!(refused.is_some_and(|entry| entry.is_err()));
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_listed_is_an_error() -> Result<()> {
+        // nothing listens on the port once the listener is dropped
+        let addr = TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        let options = BTreeMap::from(
+            [
+                ("endpoint", format!("http://{addr}").as_str()),
+                ("bucket", "bucket"),
+                ("region", "region"),
+                ("access_key_id", "key"),
+                ("secret_access_key", "secret"),
+                ("retry", "off"),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+
+        let source = OpenDALBackend::new("s3", options)?.as_source(&Excludes::default());
+
+        assert!(source.is_err_and(|err| err.to_string().contains("Error listing openDAL source.")));
+        Ok(())
     }
 
     #[test]
