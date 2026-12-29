@@ -196,9 +196,8 @@ impl Tree {
                 .ask_report()
             })? {
                 let id = node.subtree.ok_or_else(|| {
-                    RusticError::new(ErrorKind::Internal, "Node `{node}` is not a directory.")
-                        .attach_context("node", p.to_string_lossy())
-                        .ask_report()
+                    RusticError::new(ErrorKind::InvalidInput, "Node `{node}` is not a directory.")
+                        .attach_context("node", node.name().to_string_lossy())
                 })?;
                 let tree = Self::from_backend(be, index, id)?;
                 node = tree
