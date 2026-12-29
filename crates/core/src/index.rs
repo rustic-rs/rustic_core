@@ -1,6 +1,7 @@
 use std::{sync::Arc, thread::sleep, time::Duration};
 
 use bytes::Bytes;
+use log::warn;
 
 use crate::{
     backend::{FileType, decrypt::DecryptReadBackend},
@@ -89,6 +90,29 @@ pub trait ReadIndex {
     ///
     /// The [`IndexEntry`] - If it exists otherwise `None`
     fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry>;
+
+    /// Get every [`IndexEntry`] of a blob, those of unmarked packs first
+    ///
+    /// A blob two clients wrote at once, or a copy wrote again, is in several packs. Every
+    /// read of a blob reads it from [`ReadIndex::get_id`]'s entry, and from these only where
+    /// that fails, so finding them stays off the common path.
+    ///
+    /// # Arguments
+    ///
+    /// * `tpe` - The type of the blob
+    /// * `id` - The id of the blob
+    ///
+    /// # Returns
+    ///
+    /// Every [`IndexEntry`] of the blob; none if the index does not hold it. The default
+    /// returns [`ReadIndex::get_id`]'s entry alone.
+    fn get_ids<'a>(
+        &'a self,
+        tpe: BlobType,
+        id: &'a BlobId,
+    ) -> impl Iterator<Item = IndexEntry> + 'a {
+        self.get_id(tpe, id).into_iter()
+    }
 
     /// Get the total size of all blobs of the given type
     ///
@@ -182,8 +206,54 @@ pub trait ReadIndex {
                 .attach_context("id", id.to_string())
                 .attach_context("type", tpe.to_string()))
             },
-            |ie| ie.read_data(be, id),
+            |ie| self.read_blob(be, ie, id),
         )
+    }
+
+    /// Read a blob from `entry`, and where that fails, from each other entry the index holds
+    /// for it, as restic's `LoadBlob` tries every location of a blob
+    ///
+    /// # Arguments
+    ///
+    /// * `be` - The backend to read from
+    /// * `entry` - The entry to read first, as [`ReadIndex::get_id`] gives it
+    /// * `id` - The id of the blob, which its content is checked against
+    ///
+    /// # Errors
+    ///
+    /// * The error of reading `entry`, if no other entry reads either.
+    fn read_blob(
+        &self,
+        be: &impl DecryptReadBackend,
+        entry: IndexEntry,
+        id: &BlobId,
+    ) -> RusticResult<Bytes> {
+        let err = match entry.read_data(be, id) {
+            Ok(data) => return Ok(data),
+            Err(err) => err,
+        };
+        for other in self
+            .get_ids(entry.blob_type, id)
+            .filter(|other| *other != entry)
+        {
+            match other.read_data(be, id) {
+                Ok(data) => {
+                    warn!(
+                        "reading blob {id} from pack {} failed, read it from pack {}: {}",
+                        entry.pack,
+                        other.pack,
+                        err.display_log()
+                    );
+                    return Ok(data);
+                }
+                Err(other_err) => warn!(
+                    "reading blob {id} from pack {} failed too: {}",
+                    other.pack,
+                    other_err.display_log()
+                ),
+            }
+        }
+        Err(err)
     }
 }
 
@@ -200,6 +270,14 @@ pub struct GlobalIndex {
 impl ReadIndex for GlobalIndex {
     fn get_id(&self, tpe: BlobType, id: &BlobId) -> Option<IndexEntry> {
         self.index.get_id(tpe, id)
+    }
+
+    fn get_ids<'a>(
+        &'a self,
+        tpe: BlobType,
+        id: &'a BlobId,
+    ) -> impl Iterator<Item = IndexEntry> + 'a {
+        self.index.get_ids(tpe, id)
     }
 
     fn total_size(&self, tpe: BlobType) -> u64 {
