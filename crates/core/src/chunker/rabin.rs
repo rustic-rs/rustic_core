@@ -55,6 +55,9 @@ pub(crate) struct ChunkIter<R: Read + Send> {
     /// The buffer used for reading.
     buf: Vec<u8>,
 
+    /// How many bytes of the buffer the last read filled.
+    filled: usize,
+
     /// The position in the buffer.
     pos: usize,
 
@@ -101,7 +104,8 @@ impl<R: Read + Send> ChunkIter<R> {
         let split_mask: u64 = chunk_size - 1;
         Ok(Self {
             buf: vec![0; constants::BUF_SIZE],
-            pos: constants::BUF_SIZE,
+            filled: 0,
+            pos: 0,
             reader,
             split_mask,
             rabin,
@@ -125,7 +129,7 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
         let mut vec = Vec::with_capacity(self.size_hint.min(min_size));
 
         // check if some bytes exist in the buffer and if yes, use them
-        let from_buf_len = (self.buf.len() - self.pos).min(min_size);
+        let from_buf_len = (self.filled - self.pos).min(min_size);
         vec.extend_from_slice(&self.buf[self.pos..self.pos + from_buf_len]);
         self.pos += from_buf_len;
         min_size -= from_buf_len;
@@ -166,7 +170,7 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
                 break;
             }
 
-            if self.buf.len() == self.pos {
+            if self.filled == self.pos {
                 match self.reader.read(&mut self.buf[..]) {
                     Ok(0) => {
                         self.finished = true;
@@ -174,7 +178,7 @@ impl<R: Read + Send> Iterator for ChunkIter<R> {
                     }
                     Ok(size) => {
                         self.pos = 0;
-                        self.buf.truncate(size);
+                        self.filled = size;
                     }
 
                     Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -362,6 +366,43 @@ mod tests {
             .collect();
 
         assert_ron_snapshot!(chunks);
+    }
+
+    /// Answers one read short, then as many bytes as asked for, and counts the
+    /// reads.
+    struct OneShortRead<'a> {
+        data: Cursor<&'a [u8]>,
+        reads: usize,
+    }
+
+    impl Read for OneShortRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.reads += 1;
+            // The chunker reads up to the min size first, then through its buffer.
+            let short = self.data.position() == MIN_SIZE as u64;
+            let len = if short { 1 } else { buf.len() };
+            self.data.read(&mut buf[..len])
+        }
+    }
+
+    #[test]
+    fn a_short_read_does_not_shorten_the_reads_after_it() {
+        let mut data = vec![0u8; 4 * MB];
+        StdRng::seed_from_u64(23).fill_bytes(&mut data);
+        let mut reader = OneShortRead {
+            data: Cursor::new(&data),
+            reads: 0,
+        };
+
+        let chunks: Vec<_> = chunker(&mut reader, 0).map(Result::unwrap).collect();
+
+        let expected: Vec<_> = chunker(Cursor::new(&data), 0).map(Result::unwrap).collect();
+        assert!(chunks == expected, "the chunks do not depend on the reads");
+        assert!(
+            reader.reads < 2 * data.len() / constants::BUF_SIZE,
+            "{} reads",
+            reader.reads
+        );
     }
 
     #[test]
