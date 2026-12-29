@@ -277,9 +277,13 @@ impl Parent {
     ) -> Result<ItemWithParent<O>, TreeStackEmptyError> {
         let result = match item {
             TreeType::NewTree((path, node, tree)) => {
-                let parent_result = self
-                    .is_parent(&node, &tree)
-                    .map(|node| node.subtree.unwrap());
+                let parent_result = match self.is_parent(&node, &tree) {
+                    // a damaged directory without a subtree has nothing to compare with
+                    ParentResult::Matched(p_node) => p_node
+                        .subtree
+                        .map_or(ParentResult::NotFound, ParentResult::Matched),
+                    parent_result => parent_result.map(|_| TreeId::default()),
+                };
                 self.set_dir(be, index, &tree);
                 TreeType::NewTree((path, node, parent_result))
             }
@@ -347,5 +351,55 @@ mod tests {
         let result = parent.is_parent(&file_with_inode(2), OsStr::new("file"));
 
         assert_eq!(matches!(result, ParentResult::Matched(_)), expected_match);
+    }
+
+    /// A parent directory node without a subtree, matching the current directory in type, size,
+    /// mtime, ctime and inode, counts as no parent, as restic's `loadSubtree` does. The mock
+    /// backend has no expectations: nothing may be read.
+    #[test]
+    fn a_parent_dir_node_without_subtree_is_no_parent() {
+        use std::sync::Arc;
+
+        use crate::{
+            backend::{MockBackend, decrypt::DecryptBackend},
+            crypto::aespoly1305::Key,
+            index::{
+                GlobalIndex,
+                binarysorted::{IndexCollector, IndexType},
+            },
+        };
+
+        let meta = Metadata {
+            inode: 7,
+            ..Metadata::default()
+        };
+        let dir = Node::new_node(OsStr::new("sub"), NodeType::Dir, meta);
+        assert!(dir.subtree.is_none());
+        let mut parent = Parent {
+            tree_ids: Vec::new(),
+            trees: vec![(
+                Tree {
+                    nodes: vec![dir.clone()],
+                },
+                0,
+            )],
+            stack: Vec::new(),
+            ignore_ctime: false,
+            ignore_inode: false,
+        };
+        let be = DecryptBackend::new(Arc::new(MockBackend::new()), Key::new());
+        let index = GlobalIndex::new_from_index(IndexCollector::new(IndexType::Full).into_index());
+
+        let item: TreeType<(), OsString> =
+            TreeType::NewTree(("test/sub".into(), dir, OsString::from("sub")));
+        let result = parent.process(&be, &index, item).unwrap();
+
+        assert!(
+            matches!(
+                result,
+                TreeType::NewTree((_, _, ParentResult::NotFound | ParentResult::NotMatched))
+            ),
+            "{result:?}"
+        );
     }
 }
