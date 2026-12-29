@@ -228,13 +228,13 @@ impl GlobalIndex {
         }
     }
 
-    /// Create a new [`GlobalIndex`] from an [`IndexCollector`]
+    /// Create a new [`GlobalIndex`] from every index file, through an [`IndexCollector`]
     ///
     /// # Arguments
     ///
     /// * `be` - The backend to read from
     /// * `p` - The progress tracker
-    /// * `collector` - The [`IndexCollector`] to use
+    /// * `index_type` - The type of the [`IndexCollector`] to use
     ///
     /// # Errors
     ///
@@ -242,12 +242,18 @@ impl GlobalIndex {
     fn new_from_collector(
         be: &impl DecryptReadBackend,
         p: &Progress,
-        mut collector: IndexCollector,
+        index_type: IndexType,
     ) -> RusticResult<Self> {
         p.set_title("reading index...");
-        for index in be.stream_all::<IndexFile>(p)? {
-            collector.extend(index?.1.all_packs());
-        }
+        // an index file replaced by another client meanwhile reads the index again
+        let collector = be.read_all_listed::<IndexFile, _>(
+            p,
+            || IndexCollector::new(index_type),
+            |collector, _, index| {
+                collector.extend(index.all_packs());
+                Ok(())
+            },
+        )?;
 
         p.finish();
 
@@ -261,7 +267,7 @@ impl GlobalIndex {
     /// * `be` - The backend to read from
     /// * `p` - The progress tracker
     pub fn new(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(IndexType::Full))
+        Self::new_from_collector(be, p, IndexType::Full)
     }
 
     /// Create a new [`GlobalIndex`] with only full trees
@@ -275,7 +281,7 @@ impl GlobalIndex {
     ///
     /// * If the index could not be read
     pub fn only_full_trees(be: &impl DecryptReadBackend, p: &Progress) -> RusticResult<Self> {
-        Self::new_from_collector(be, p, IndexCollector::new(IndexType::DataIds))
+        Self::new_from_collector(be, p, IndexType::DataIds)
     }
 
     /// Convert the `Arc<Index>` to an Index

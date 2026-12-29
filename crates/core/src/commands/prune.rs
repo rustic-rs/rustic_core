@@ -676,8 +676,6 @@ impl PrunePlan {
             .attach_context("config_version", version.to_string()));
         }
 
-        let mut index_files = Vec::new();
-
         // The snapshots are read before the index: a backup writes its index files
         // before its snapshot, so every blob a snapshot read here references is in an
         // index file listed below. A backup that finishes during the index read is
@@ -685,14 +683,16 @@ impl PrunePlan {
         let snap_trees = read_snapshot_trees(repo, be, &opts.ignore_snaps)?;
 
         let p = repo.progress_counter("reading index...");
-        let mut index_collector = IndexCollector::new(IndexType::OnlyTrees);
-
-        for index in be.stream_all::<IndexFile>(&p)? {
-            let (id, index) = index?;
-            index_collector.extend(index.clone().all_packs());
-
-            index_files.push((id, index));
-        }
+        // an index file replaced by another client meanwhile reads the index again
+        let (index_collector, index_files) = be.read_all_listed::<IndexFile, _>(
+            &p,
+            || (IndexCollector::new(IndexType::OnlyTrees), Vec::new()),
+            |(index_collector, index_files), id, index| {
+                index_collector.extend(index.clone().all_packs());
+                index_files.push((id, index));
+                Ok(())
+            },
+        )?;
         p.finish();
 
         let (used_ids, total_size) = {
@@ -1491,17 +1491,10 @@ fn read_snapshot_trees<S>(
     let ignore_snaps: BTreeSet<_> = ignore_snaps.iter().collect();
 
     let p = repo.progress_counter("reading snapshots...");
-    let list: Vec<_> = be
-        .list(FileType::Snapshot)?
-        .into_iter()
-        .map(SnapshotId::from)
-        .filter(|id| !ignore_snaps.contains(&id))
-        .collect();
-    let snap_trees: Vec<_> = be
-        .stream_list::<SnapshotFile>(list, &p)?
-        .into_iter()
-        .map_ok(|(_, snap)| snap.tree)
-        .try_collect()?;
+    // a snapshot another client rewrote or forgot since the listing lists them again
+    let (_, snaps) =
+        be.read_all_but::<SnapshotFile>(&p, |id| ignore_snaps.contains(&SnapshotId::from(*id)))?;
+    let snap_trees: Vec<_> = snaps.into_iter().map(|(_, snap)| snap.tree).collect();
     p.finish();
     Ok(snap_trees)
 }
