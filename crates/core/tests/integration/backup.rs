@@ -249,6 +249,26 @@ fn test_backup_stdin_command(
     Ok(())
 }
 
+#[cfg(not(windows))]
+#[rstest]
+fn test_backup_failing_stdin_command_saves_no_snapshot(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    // Fixtures
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let paths = PathList::from_string("-")?;
+
+    // writes part of its output, then fails
+    let cmd: CommandInput = "sh -c 'echo partial; exit 1'".parse()?;
+    let opts = BackupOptions::default()
+        .stdin_filename("test")
+        .stdin_command(cmd);
+
+    assert!(repo.backup(&opts, &paths, SnapshotFile::default()).is_err());
+    assert_eq!(repo.get_all_snapshots()?, vec![]);
+    Ok(())
+}
+
 #[cfg(not(any(windows, target_os = "openbsd")))]
 #[rstest]
 fn test_backup_excludes_xattr_entries(set_up_repo: Result<RepoOpen>) -> Result<()> {

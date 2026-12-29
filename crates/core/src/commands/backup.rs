@@ -209,9 +209,13 @@ pub struct BackupOptions {
 /// * `opts` - The backup options
 /// * `src` - The source to backup
 /// * `snap` - The snapshot with raw information
+/// * `backup_paths` - The paths of the source
+/// * `finish_source` - Called once the source is read and before the snapshot is saved.
+///   If it fails, no snapshot is saved.
 ///
 /// # Errors
 ///
+/// * If `finish_source` fails.
 /// * If sending the message to the raw packer fails.
 /// * If converting the data length to u64 fails
 /// * If sending the message to the raw packer fails.
@@ -227,6 +231,7 @@ pub(crate) fn archive<S, R>(
     src: &S,
     mut snap: SnapshotFile,
     backup_paths: &[PathBuf],
+    finish_source: impl FnOnce() -> RusticResult<()>,
 ) -> RusticResult<SnapshotFile>
 where
     R: IndexedIds,
@@ -293,6 +298,7 @@ where
         opts.parent_opts.skip_if_unchanged,
         opts.no_scan,
         &p,
+        finish_source,
     )
 }
 
@@ -336,12 +342,12 @@ pub(crate) fn backup<R: IndexedIds>(
         opts.parent_opts.force = true;
         if let Some(command) = &opts.stdin_command {
             let src = ChildStdoutSource::new(command, path)?;
-            let res = archive(repo, &opts, &src, snap, &backup_paths)?;
-            src.finish()?;
-            res
+            // a command which failed may have written only part of its output,
+            // so its exit status is checked before the snapshot is saved
+            archive(repo, &opts, &src, snap, &backup_paths, || src.finish())?
         } else {
             let src = StdinSource::new(path);
-            archive(repo, &opts, &src, snap, &backup_paths)?
+            archive(repo, &opts, &src, snap, &backup_paths, || Ok(()))?
         }
     } else {
         let backup_path = source.paths();
@@ -351,7 +357,7 @@ pub(crate) fn backup<R: IndexedIds>(
             &opts.ignore_filter_opts,
             &backup_path,
         )?;
-        archive(repo, opts, &src, snap, &backup_path)?
+        archive(repo, opts, &src, snap, &backup_path, || Ok(()))?
     };
 
     Ok(snap)
