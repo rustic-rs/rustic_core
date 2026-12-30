@@ -33,16 +33,8 @@ jobs:
             target: x86_64-pc-windows-gnu
             architecture: x86_64
             use-cross: false
-          - os: macos-latest
-            os-name: macos
-            target: x86_64-apple-darwin
-            architecture: x86_64
-            use-cross: false
-          - os: macos-latest
-            os-name: macos
-            target: aarch64-apple-darwin
-            architecture: arm64
-            use-cross: true
+          # Both macOS targets are checked by the heavy CI workflow; native
+          # macOS tests still run on every pull request.
           - os: ubuntu-latest
             os-name: linux
             target: x86_64-unknown-linux-gnu
