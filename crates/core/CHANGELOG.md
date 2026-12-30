@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.15.1](https://github.com/rustic-rs/rustic_core/compare/rustic_core-v0.15.0...rustic_core-v0.15.1) - 2026-12-30
+
+### Added
+
+- Use features for opendal services ([#768](https://github.com/rustic-rs/rustic_core/pull/768))
+
+### Fixed
+
+- *(tree)* name the non-directory component in path errors ([#765](https://github.com/rustic-rs/rustic_core/pull/765))
+
 ## [0.15.0](https://github.com/rustic-rs/rustic_core/compare/rustic_core-v0.14.0...rustic_core-v0.15.0) - 2026-12-27
 
 ### Added
