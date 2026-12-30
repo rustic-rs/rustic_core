@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.9.1](https://github.com/rustic-rs/rustic_core/compare/rustic_backend-v0.9.0...rustic_backend-v0.9.1) - 2026-12-30
+
+### Added
+
+- Use features for opendal services ([#768](https://github.com/rustic-rs/rustic_core/pull/768))
+- enable sftp support on windows ([#766](https://github.com/rustic-rs/rustic_core/pull/766))
+
 ## [0.9.0](https://github.com/rustic-rs/rustic_core/compare/rustic_backend-v0.8.0...rustic_backend-v0.9.0) - 2026-12-27
 
 ### Added
