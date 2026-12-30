@@ -99,6 +99,32 @@ fn ids_of(be: &InMemoryBackend, tpe: FileType) -> Result<BTreeSet<Id>> {
 }
 
 #[rstest]
+fn cat_blob_reads_tree_in_pack_marked_for_deletion(
+    tar_gz_testdata: Result<TestSource>,
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    let source = tar_gz_testdata?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let snapshot = repo.backup(
+        &BackupOptions::default(),
+        &source.path_list(),
+        SnapshotFile::default(),
+    )?;
+    let id = snapshot.tree.to_hex();
+    let repo = repo.to_indexed()?;
+    let tree = repo.cat_blob_any(id.as_str())?;
+
+    let repo = repo.drop_index();
+    repo.delete_snapshots(&[snapshot.id])?;
+    let opts = PruneOptions::default().instant_delete(false);
+    repo.prune(&opts, repo.prune_plan(&opts)?)?;
+
+    let repo = repo.to_indexed()?;
+    assert_eq!(repo.cat_blob_any(id.as_str())?, tree);
+    Ok(())
+}
+
+#[rstest]
 fn test_prune_marks_unindexed_packs_beside_a_single_small_index(
     tar_gz_testdata: Result<TestSource>,
 ) -> Result<()> {
