@@ -51,10 +51,12 @@ opendal-all = [
   "ghac",
   "http",
   "ipmfs",
+  "memory",
   "obs",
   "oss",
   "onedrive",
   "s3",
+  "sftp",
   "swift",
   "webdav",
   "webhdfs",
@@ -67,6 +69,7 @@ opendal = [
   "dep:rayon",
   "dep:tokio",
   "dep:typed-path",
+  "tokio/rt-multi-thread",
 ]
 reqwest = ["dep:reqwest"]
 rest = [
@@ -168,7 +171,7 @@ semver = { version = "1.0.27", optional = true }
 bytesize = "2.3.1"
 # The TLS backend is selected through the `tls-rustls`/`tls-native`
 # features instead of this crate's default (which is rustls).
-opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
+opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "layers-throttle"], optional = true }
 opendal-http-transport-reqwest = { version = "0.60.0", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
