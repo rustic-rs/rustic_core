@@ -654,11 +654,7 @@ impl LocalDestination {
             .ok_or_else(|| LocalDestinationErrorKind::FileDoesNotHaveParent(filename.clone()))?;
         fs::create_dir_all(dir).map_err(LocalDestinationErrorKind::DirectoryCreationFailed)?;
 
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(filename)
+        open_for_writing(&filename)
             .map_err(LocalDestinationErrorKind::OpeningFileFailed)?
             .set_len(size)
             .map_err(LocalDestinationErrorKind::SettingFileLengthFailed)?;
@@ -878,12 +874,8 @@ impl LocalDestination {
         data: &[u8],
     ) -> LocalDestinationResult<()> {
         let filename = self.path(item)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(filename)
-            .map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
+        let mut file =
+            open_for_writing(&filename).map_err(LocalDestinationErrorKind::OpeningFileFailed)?;
         _ = file
             .seek(SeekFrom::Start(offset))
             .map_err(LocalDestinationErrorKind::CouldNotSeekToPositionInFile)?;
@@ -926,6 +918,69 @@ impl LocalDestination {
         })?;
         Ok(())
     }
+}
+
+/// Open `filename` for writing without truncating it, creating it if it does not exist.
+///
+/// A file which is read-only for its owner (e.g. one that an earlier restore has given the mode of
+/// the snapshot) cannot be opened for writing. The owner's write permission is added to such a
+/// file, as the permissions of the restored files are set from the snapshot after their contents
+/// have been restored.
+///
+/// # Arguments
+///
+/// * `filename` - The path of the file to open
+///
+/// # Errors
+///
+/// * If the file could not be opened, or made writable.
+fn open_for_writing(filename: &Path) -> std::io::Result<File> {
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(filename)
+    };
+    match open() {
+        Err(err)
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                && make_owner_writable(filename) =>
+        {
+            open()
+        }
+        opened => opened,
+    }
+}
+
+/// Add the write permission of the owner to the read-only regular file `filename`.
+///
+/// A symbolic link is not followed.
+///
+/// # Arguments
+///
+/// * `filename` - The path of the file to make writable
+///
+/// # Returns
+///
+/// `true` if `filename` is a regular file which is writable for its owner now.
+#[cfg(not(windows))]
+fn make_owner_writable(filename: &Path) -> bool {
+    let Ok(metadata) = fs::symlink_metadata(filename) else {
+        return false;
+    };
+    let mode = metadata.permissions().mode();
+    // Another thread may have added the permission already.
+    metadata.is_file()
+        && (mode & 0o200 != 0
+            || fs::set_permissions(filename, fs::Permissions::from_mode(mode | 0o200)).is_ok())
+}
+
+#[cfg(windows)]
+// TODO: Windows support
+#[allow(clippy::missing_const_for_fn)]
+fn make_owner_writable(_filename: &Path) -> bool {
+    false
 }
 
 /// Hardlink `filename` to `source`, replacing a different entry that sits at `filename`.
@@ -1061,6 +1116,44 @@ mod tests {
             xattr::get(temp.path().join("file"), "user.after")?,
             Some(b"kept".to_vec())
         );
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn set_length_and_write_at_succeed_on_a_read_only_file()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let file = temp.path().join("file");
+        fs::write(&file, "old content")?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444))?;
+
+        dest.set_length("file", 4)?;
+        dest.write_at("file", 0, b"new!")?;
+
+        assert_eq!(fs::read_to_string(&file)?, "new!");
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn set_length_leaves_the_target_of_a_symlink_to_a_read_only_file_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let outside = tempdir()?;
+        let dest = LocalDestination::new(temp.path().to_str().unwrap(), false, false)?;
+        let target = outside.path().join("target");
+        fs::write(&target, "outside")?;
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o444))?;
+        symlink(&target, temp.path().join("link"))?;
+
+        // Root may write to every file, so the call can succeed for it.
+        let result = dest.set_length("link", 3);
+
+        if result.is_err() {
+            assert_eq!(fs::metadata(&target)?.permissions().mode() & 0o777, 0o444);
+        }
         Ok(())
     }
 

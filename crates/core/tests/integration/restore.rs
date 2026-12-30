@@ -127,26 +127,60 @@ fn test_restore_damaged_pack_returns_error() -> Result<()> {
 
 #[cfg(unix)]
 #[rstest]
-fn test_restore_over_read_only_file_returns_error(set_up_repo: Result<RepoOpen>) -> Result<()> {
+fn test_restore_into_read_only_dir_returns_error(set_up_repo: Result<RepoOpen>) -> Result<()> {
     use std::fs::{OpenOptions, Permissions};
     use std::os::unix::fs::PermissionsExt;
 
     let repo = backup_hello(set_up_repo?)?;
 
     let restore_dir = tempdir()?;
-    let file = restore_dir.path().join("a.txt");
-    fs::write(&file, "old")?;
-    fs::set_permissions(&file, Permissions::from_mode(0o444))?;
     fs::set_permissions(restore_dir.path(), Permissions::from_mode(0o555))?;
 
     // e.g. running as root; mode bits are not enforced
-    let writable = OpenOptions::new().write(true).open(&file).is_ok();
+    let probe = restore_dir.path().join("probe");
+    let writable = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .is_ok();
+    if writable {
+        fs::remove_file(&probe)?;
+    }
     let res = (!writable).then(|| restore_into(&repo, "latest:test", restore_dir.path()));
 
     fs::set_permissions(restore_dir.path(), Permissions::from_mode(0o755))?;
     if let Some(res) = res {
         assert!(res.is_err());
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[rstest]
+fn test_restore_over_read_only_file(set_up_repo: Result<RepoOpen>) -> Result<()> {
+    use std::fs::Permissions;
+    use std::os::unix::fs::PermissionsExt;
+
+    // back up a read-only file `a.txt` with content "hello" as `test`
+    let src = tempdir()?;
+    fs::write(src.path().join("a.txt"), "hello")?;
+    fs::set_permissions(src.path().join("a.txt"), Permissions::from_mode(0o444))?;
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let restore_dir = tempdir()?;
+    let file = restore_dir.path().join("a.txt");
+    fs::write(&file, "old content, which is longer")?;
+    fs::set_permissions(&file, Permissions::from_mode(0o444))?;
+
+    restore_into(&repo, "latest:test", restore_dir.path())?;
+
+    assert_eq!(fs::read_to_string(&file)?, "hello");
+    // the mode is set from the snapshot after the contents are restored
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o444);
     Ok(())
 }
 
