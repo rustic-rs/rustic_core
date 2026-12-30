@@ -34,8 +34,6 @@ default = ["opendal-all", "rest", "rclone", "tls-rustls"]
 cli = ["merge", "clap"]
 merge = ["dep:conflate"]
 clap = ["dep:clap"]
-# rest = ["dep:reqwest", "dep:backon"]
-# rclone = ["rest", "dep:rand", "dep:semver"]
 # opendal services
 opendal-all = [
   "azblob",
@@ -55,6 +53,7 @@ opendal-all = [
   "obs",
   "oss",
   "onedrive",
+  "pcloud",
   "s3",
   "sftp",
   "swift",
@@ -64,6 +63,7 @@ opendal-all = [
 ]
 opendal = [
   "reqwest",
+  "dep:bytesize",
   "dep:opendal",
   "dep:opendal-http-transport-reqwest",
   "dep:rayon",
@@ -80,6 +80,7 @@ rest = [
   "tokio/rt-multi-thread",
 ]
 rclone = ["rest", "dep:semver"]
+
 # TLS backend used by the `reqwest` based backends (`opendal`, `rest`,
 # `rclone`).  Enable exactly one of these.
 tls-rustls = [
@@ -99,6 +100,7 @@ tls-native = [
 # OpenSSL headers, so this keeps those jobs buildable; normal users should
 # prefer plain `tls-native` (system OpenSSL).
 tls-native-vendored = ["tls-native", "reqwest/native-tls-vendored"]
+
 azblob = ["opendal", "opendal?/services-azblob"]
 azdls = ["opendal", "opendal?/services-azdls"]
 azfile = ["opendal", "opendal?/services-azfile"]
@@ -116,6 +118,7 @@ memory = ["opendal", "opendal?/services-memory"]
 obs = ["opendal", "opendal?/services-obs"]
 onedrive = ["opendal", "opendal?/services-onedrive"]
 oss = ["opendal", "opendal?/services-oss"]
+pcloud = ["opendal", "opendal?/services-pcloud"]
 s3 = ["opendal", "opendal?/services-s3"]
 sftp = ["opendal", "opendal?/services-sftp"]
 swift = ["opendal", "opendal?/services-swift"]
@@ -168,7 +171,7 @@ futures-util = { version = "0.3.34", default-features = false, optional = true }
 semver = { version = "1.0.27", optional = true }
 
 # opendal backend
-bytesize = "2.3.1"
+bytesize = { version = "2.3.1", optional = true }
 # The TLS backend is selected through the `tls-rustls`/`tls-native`
 # features instead of this crate's default (which is rustls).
 opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "layers-throttle"], optional = true }
