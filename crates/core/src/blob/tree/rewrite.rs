@@ -160,6 +160,7 @@ impl<'a, BE: DecryptFullBackend, I: ReadGlobalIndex> Rewriter<'a, BE, I> {
 #[derive(Debug, Default, Clone, Copy, Add)]
 pub struct Summary {
     pub files: u64,
+    pub regular_files: u64,
     pub size: u64,
     pub dirs: u64,
 }
@@ -184,6 +185,7 @@ impl Summary {
         }
 
         if node.is_file() {
+            self.regular_files += 1;
             self.size += node.meta.size;
         }
     }
