@@ -10,7 +10,7 @@ use crate::{
     util::{BackendLocation, location_to_type_and_path},
 };
 
-#[cfg(feature = "opendal")]
+#[cfg(feature = "opendal-base")]
 use crate::opendal::OpenDALBackend;
 
 #[cfg(feature = "rclone")]
@@ -170,7 +170,7 @@ pub enum SupportedBackend {
     #[strum(serialize = "rest", to_string = "REST Backend")]
     Rest,
 
-    #[cfg(feature = "opendal")]
+    #[cfg(feature = "opendal-base")]
     /// An openDAL backend (general)
     #[strum(serialize = "opendal", to_string = "openDAL Backend")]
     OpenDAL,
@@ -190,7 +190,7 @@ impl BackendChoice for SupportedBackend {
             Self::Rclone => Arc::new(RcloneBackend::new(location, options)?),
             #[cfg(feature = "rest")]
             Self::Rest => Arc::new(RestBackend::new(location, options)?),
-            #[cfg(feature = "opendal")]
+            #[cfg(feature = "opendal-base")]
             Self::OpenDAL => Arc::new(OpenDALBackend::new(location, options)?),
         })
     }
@@ -209,7 +209,7 @@ mod tests {
     #[case("rclone", SupportedBackend::Rclone)]
     #[cfg(feature = "rest")]
     #[case("rest", SupportedBackend::Rest)]
-    #[cfg(feature = "opendal")]
+    #[cfg(feature = "opendal-base")]
     #[case("opendal", SupportedBackend::OpenDAL)]
     fn test_try_from_is_ok(#[case] input: &str, #[case] expected: SupportedBackend) {
         assert_eq!(SupportedBackend::try_from(input).unwrap(), expected);

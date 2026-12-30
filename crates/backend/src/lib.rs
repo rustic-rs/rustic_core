@@ -65,7 +65,7 @@ pub mod util;
 pub(crate) mod reqwest;
 
 /// `OpenDAL` backend for Rustic.
-#[cfg(feature = "opendal")]
+#[cfg(feature = "opendal-base")]
 pub mod opendal;
 
 /// `Rclone` backend for Rustic.
@@ -76,7 +76,7 @@ pub mod rclone;
 #[cfg(feature = "rest")]
 pub mod rest;
 
-#[cfg(feature = "opendal")]
+#[cfg(feature = "opendal-base")]
 pub use crate::opendal::OpenDALBackend;
 
 #[cfg(feature = "rclone")]
