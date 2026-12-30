@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 jiff = "1.0.0"
-rustic_backend = { workspace = true }
+rustic_backend = { workspace = true, features = ["default"] }
 rustic_core = { workspace = true }
 simplelog = { workspace = true }
 

@@ -101,7 +101,7 @@ mod tests {
         (SupportedBackend::Rest,
         BackendLocation::try_from("https://example.com/tmp/repo").unwrap())
     )]
-    #[cfg(feature = "opendal")]
+    #[cfg(feature = "opendal-base")]
     #[case(
         "opendal:https://example.com/tmp/repo",
         (SupportedBackend::OpenDAL,

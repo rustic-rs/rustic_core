@@ -123,8 +123,8 @@ mockall = "0.15"
 pretty_assertions = "1.4.1"
 proptest = { version = "1.10.0", default-features = false, features = ["std"] }
 rstest = { workspace = true }
-# We need to have rustic_backend here, because the doc-tests in lib.rs of rustic_core
-rustic_backend = { workspace = true }
+# We need to have rustic_backend here, some tests use the local backend
+rustic_backend = { workspace = true, default-features = false }
 rustic_testing = { workspace = true }
 tar = "0.4.44"
 toml = "1.0.3"

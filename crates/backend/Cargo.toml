@@ -34,8 +34,36 @@ default = ["opendal", "rest", "rclone", "tls-rustls"]
 cli = ["merge", "clap"]
 merge = ["dep:conflate"]
 clap = ["dep:clap"]
+# all opendal services
 opendal = [
+  "azblob",
+  "azdls",
+  "azfile",
+  "b2",
+  "cos",
+  "dropbox",
+  "ftp",
+  "fs",
+  "gcs",
+  "gdrive",
+  "ghac",
+  "http",
+  "ipmfs",
+  "memory",
+  "obs",
+  "oss",
+  "onedrive",
+  "pcloud",
+  "s3",
+  "sftp",
+  "swift",
+  "webdav",
+  "webhdfs",
+  "yandex-disk",
+]
+opendal-base = [
   "reqwest",
+  "dep:bytesize",
   "dep:opendal",
   "dep:opendal-http-transport-reqwest",
   "dep:rayon",
@@ -52,8 +80,9 @@ rest = [
   "tokio/rt-multi-thread",
 ]
 rclone = ["rest", "dep:semver"]
+
 # TLS backend used by the `reqwest` based backends (`opendal`, `rest`,
-# `rclone`).  Enable exactly one of these.
+# `rclone`).  Enable exactly one of these if you use rest/rclone or an opendal service.
 tls-rustls = [
   "reqwest",
   "reqwest/rustls",
@@ -71,6 +100,31 @@ tls-native = [
 # OpenSSL headers, so this keeps those jobs buildable; normal users should
 # prefer plain `tls-native` (system OpenSSL).
 tls-native-vendored = ["tls-native", "reqwest/native-tls-vendored"]
+
+azblob = ["opendal-base", "opendal?/services-azblob"]
+azdls = ["opendal-base", "opendal?/services-azdls"]
+azfile = ["opendal-base", "opendal?/services-azfile"]
+b2 = ["opendal-base", "opendal?/services-b2"]
+cos = ["opendal-base", "opendal?/services-cos"]
+dropbox = ["opendal-base", "opendal?/services-dropbox"]
+fs = ["opendal-base", "opendal?/services-fs"]
+ftp = ["opendal-base", "opendal?/services-ftp"]
+gcs = ["opendal-base", "opendal?/services-gcs"]
+gdrive = ["opendal-base", "opendal?/services-gdrive"]
+ghac = ["opendal-base", "opendal?/services-ghac"]
+http = ["opendal-base", "opendal?/services-http"]
+ipmfs = ["opendal-base", "opendal?/services-ipmfs"]
+memory = ["opendal-base", "opendal?/services-memory"]
+obs = ["opendal-base", "opendal?/services-obs"]
+onedrive = ["opendal-base", "opendal?/services-onedrive"]
+oss = ["opendal-base", "opendal?/services-oss"]
+pcloud = ["opendal-base", "opendal?/services-pcloud"]
+s3 = ["opendal-base", "opendal?/services-s3"]
+sftp = ["opendal-base", "opendal?/services-sftp"]
+swift = ["opendal-base", "opendal?/services-swift"]
+webdav = ["opendal-base", "opendal?/services-webdav"]
+webhdfs = ["opendal-base", "opendal?/services-webhdfs"]
+yandex-disk = ["opendal-base", "opendal?/services-yandex-disk"]
 
 [dependencies]
 # core
@@ -117,10 +171,10 @@ futures-util = { version = "0.3.34", default-features = false, optional = true }
 semver = { version = "1.0.27", optional = true }
 
 # opendal backend
-bytesize = "2.3.1"
+bytesize = { version = "2.3.1", optional = true }
 # The TLS backend is selected through the `tls-rustls`/`tls-native`
 # features instead of this crate's default (which is rustls).
-opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "services-b2", "services-ftp", "services-sftp", "services-swift", "services-azblob", "services-azdls", "services-cos", "services-fs", "services-dropbox", "services-gdrive", "services-gcs", "services-ghac", "services-http", "services-ipmfs", "services-memory", "services-obs", "services-onedrive", "services-oss", "services-pcloud", "services-s3", "services-webdav", "services-webhdfs", "services-azfile", "layers-throttle", "services-yandex-disk"], optional = true }
+opendal = { version = "0.60.0", default-features = false, features = ["auto-register-services", "auto-simulate", "executors-tokio", "layers-concurrent-limit", "layers-logging", "layers-retry", "layers-timeout", "reqsign-rustcrypto", "blocking", "layers-throttle"], optional = true }
 opendal-http-transport-reqwest = { version = "0.60.0", optional = true, default-features = false }
 
 [target.'cfg(windows)'.dependencies]
