@@ -76,8 +76,23 @@ jobs:
         with:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@82a92a6e8fbeee089604da2575dc567ae9ddeaab # v2
+      - name: Detect core-only changes
+        if: runner.os != 'Linux'
+        id: changes
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: bash .github/scripts/core-only-changes.sh
       - name: Run Cargo Test
-        run: cargo +${{ matrix.rust }} test --all-targets --all-features --workspace --examples
+        shell: bash
+        run: |
+          args=(--all-targets --all-features --workspace --examples)
+          if [[ "${{ steps.changes.outputs.core_only }}" == "true" ]]; then
+            args+=(--exclude rustic_backend)
+          fi
+          cargo +${{ matrix.rust }} test "${args[@]}"
         id: run_tests
         env:
           INSTA_UPDATE: new
@@ -90,14 +105,8 @@ jobs:
 
   docs:
     name: Build docs
-    runs-on: ${{ matrix.job.os }}
-    strategy:
-      matrix:
-        rust: [stable]
-        job:
-          - os: macos-latest
-          - os: ubuntu-latest
-          - os: windows-latest
+    # Platform-specific documentation is also built by the heavy CI workflow.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         if: github.event_name != 'pull_request'
@@ -113,10 +122,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@a54c7afa936fefeb4456b2dd8068152669aa8203 # v1
         with:
-          toolchain: ${{ matrix.rust }}
+          toolchain: stable
       - uses: Swatinem/rust-cache@82a92a6e8fbeee089604da2575dc567ae9ddeaab # v2
       - name: Run Cargo Doc
-        run: cargo +${{ matrix.rust }} doc --no-deps --all-features --workspace --examples
+        run: cargo +stable doc --no-deps --all-features --workspace --examples
 
   result:
     name: Result (CI)
