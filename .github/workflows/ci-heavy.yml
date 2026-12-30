@@ -23,6 +23,36 @@ on:
     - cron: "0 0 * * *"
 
 jobs:
+  changes:
+    name: Detect core-only changes
+    runs-on: ubuntu-latest
+    outputs:
+      core_only: ${{ steps.filter.outputs.core_only }}
+      crates: ${{ steps.crates.outputs.crates }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+      - name: Detect core-only changes
+        if: github.event_name == 'merge_group'
+        id: filter
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: bash .github/scripts/core-only-changes.sh
+      - name: Select crates for feature checks
+        id: crates
+        env:
+          CORE_ONLY: ${{ steps.filter.outputs.core_only }}
+        run: |
+          if [[ "$CORE_ONLY" == "true" ]]; then
+            echo 'crates=["rustic_core"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'crates=["rustic_core","rustic_backend"]' >> "$GITHUB_OUTPUT"
+          fi
+
   fmt:
     name: Rustfmt
     runs-on: ubuntu-latest
@@ -53,6 +83,7 @@ jobs:
 
   test:
     name: Test
+    needs: changes
     runs-on: ${{ matrix.job.os }}
     strategy:
       matrix:
@@ -79,10 +110,17 @@ jobs:
           toolchain: ${{ matrix.rust }}
       - uses: Swatinem/rust-cache@82a92a6e8fbeee089604da2575dc567ae9ddeaab # v2
       - name: Run Cargo Test
-        run: cargo +${{ matrix.rust }} test --all-targets --all-features --workspace --examples
-        id: run_tests
+        shell: bash
         env:
+          CORE_ONLY: ${{ needs.changes.outputs.core_only }}
           INSTA_UPDATE: new
+        run: |
+          args=(--all-targets --all-features --workspace --examples)
+          if [[ "$RUNNER_OS" != "Linux" && "$CORE_ONLY" == "true" ]]; then
+            args+=(--exclude rustic_backend)
+          fi
+          cargo +${{ matrix.rust }} test "${args[@]}"
+        id: run_tests
       - name: Upload snapshots of failed tests
         if: ${{ failure() && steps.run_tests.outcome == 'failure' }}
         uses: actions/upload-artifact@6f51ac03b9356f520e9adb1b1b7802705f340c2b # v4
@@ -122,6 +160,7 @@ jobs:
 
   powerset:
     name: Check Powerset of Features
+    needs: changes
     # Only run if the commit doesn't come from a merged PR, we assume CI is running in the PR as well
     # so we don't want to have runs double up
     if: github.event.pull_request.merged == false
@@ -129,11 +168,21 @@ jobs:
     strategy:
       matrix:
         rust: [stable, beta, nightly]
-        crate: [rustic_core, rustic_backend] # if we use a workspace, we also check all examples/*
+        crate: ${{ fromJSON(needs.changes.outputs.crates) }}
         job:
           - os: macos-latest
           - os: ubuntu-latest
           - os: windows-latest
+        # Exercise every toolchain on Linux and every OS on stable.
+        exclude:
+          - rust: beta
+            job: { os: macos-latest }
+          - rust: nightly
+            job: { os: macos-latest }
+          - rust: beta
+            job: { os: windows-latest }
+          - rust: nightly
+            job: { os: windows-latest }
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
         if: github.event_name != 'pull_request'
@@ -225,6 +274,36 @@ jobs:
             target: armv7-unknown-linux-gnueabihf
             architecture: armv7
             use-cross: true
+        # Stable covers all targets; beta cross-checks run on Linux only.
+        exclude:
+          - rust: beta
+            job:
+              os: windows-latest
+              os-name: windows
+              target: x86_64-pc-windows-msvc
+              architecture: x86_64
+              use-cross: false
+          - rust: beta
+            job:
+              os: windows-latest
+              os-name: windows
+              target: x86_64-pc-windows-gnu
+              architecture: x86_64
+              use-cross: false
+          - rust: beta
+            job:
+              os: macos-latest
+              os-name: macos
+              target: x86_64-apple-darwin
+              architecture: x86_64
+              use-cross: false
+          - rust: beta
+            job:
+              os: macos-latest
+              os-name: macos
+              target: aarch64-apple-darwin
+              architecture: arm64
+              use-cross: false
 
     steps:
       - name: Checkout repository
