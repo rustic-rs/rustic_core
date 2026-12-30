@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 globset = "0.4.18"
-rustic_backend = { workspace = true }
+rustic_backend = { workspace = true, features = ["default"] }
 rustic_core = { workspace = true }
 simplelog = { workspace = true }
 

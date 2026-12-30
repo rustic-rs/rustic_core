@@ -13,7 +13,7 @@ rust-version = "1.95.0"
 
 [workspace.dependencies]
 # Internal Dependencies
-rustic_backend = { path = "crates/backend", version = "0" }
+rustic_backend = { path = "crates/backend", version = "0", default-features = false }
 rustic_core = { path = "crates/core", version = "0" }
 rustic_testing = { path = "crates/testing", version = "0" }
 
