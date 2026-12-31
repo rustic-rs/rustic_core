@@ -308,7 +308,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, decrypt::DecryptBackend},
+        backend::{MockBackend, concurrent::ConcurrencyBackend, decrypt::DecryptBackend},
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         id::Id,
     };
@@ -331,7 +331,10 @@ mod tests {
             pack: PackId::from(Id::default()),
             location,
         };
-        Ok((DecryptBackend::new(Arc::new(back), key), entry))
+        Ok((
+            DecryptBackend::new(Arc::new(ConcurrencyBackend::new_with_default(back)), key),
+            entry,
+        ))
     }
 
     #[test]
