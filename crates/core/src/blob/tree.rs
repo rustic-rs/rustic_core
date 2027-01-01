@@ -205,9 +205,11 @@ impl Tree {
                     .into_iter()
                     .find(|node| node.name() == p)
                     .ok_or_else(|| {
-                        RusticError::new(ErrorKind::Internal, "Node `{node}` not found in tree.")
-                            .attach_context("node", p.to_string_lossy())
-                            .ask_report()
+                        RusticError::new(
+                            ErrorKind::InvalidInput,
+                            "Node `{node}` not found in tree.",
+                        )
+                        .attach_context("node", p.to_string_lossy())
                     })?;
             }
         }

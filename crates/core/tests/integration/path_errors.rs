@@ -46,3 +46,28 @@ fn path_through_a_file_names_the_file() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn path_missing_in_snapshot_names_the_component() -> Result<()> {
+    let dir = tempdir()?;
+    let src = dir.path().join("src");
+    fs::create_dir_all(src.join("real/sub"))?;
+    fs::write(src.join("real/sub/file"), b"hi")?;
+
+    let repo = set_up_repo()?.to_indexed_ids()?;
+    let snap = repo.backup(
+        &BackupOptions::default().as_path(std::path::PathBuf::from("src")),
+        &PathList::from_string(src.to_str().unwrap())?,
+        SnapshotFile::default(),
+    )?;
+    let repo = repo.to_indexed()?;
+
+    // missing at the top level, as the last component and in the middle of the path
+    for path in ["missing", "src/real/missing", "src/missing/sub"] {
+        let err = repo.node_from_path(snap.tree, Path::new(path)).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Node `missing` not found in tree."), "{msg}");
+        assert!(!msg.contains("We believe this is a bug"), "{msg}");
+    }
+    Ok(())
+}
