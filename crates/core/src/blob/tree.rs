@@ -629,7 +629,7 @@ pub struct TreeStreamerOnce {
     /// The queue to send tree IDs to
     queue_in: Option<Sender<(PathBuf, TreeId, usize)>>,
     /// The queue to receive trees from
-    queue_out: Receiver<RusticResult<(PathBuf, Tree, usize)>>,
+    queue_out: Receiver<(PathBuf, usize, RusticResult<Tree>)>,
     /// The handles of the loader threads
     loaders: Vec<JoinHandle<()>>,
     /// The progress indicator
@@ -677,7 +677,7 @@ impl TreeStreamerOnce {
             loaders.push(std::thread::spawn(move || {
                 for (path, id, count) in in_rx {
                     if out_tx
-                        .send(Tree::from_backend(&be, &index, id).map(|tree| (path, tree, count)))
+                        .send((path, count, Tree::from_backend(&be, &index, id)))
                         .is_err()
                     {
                         break;
@@ -753,6 +753,18 @@ impl TreeStreamerOnce {
     }
 }
 
+impl TreeStreamerOnce {
+    /// Counts a tree of the snapshot tree `count` as done, loaded or not.
+    fn finish_tree(&mut self, count: usize) {
+        self.counter[count] -= 1;
+
+        if self.counter[count] == 0 {
+            self.p.inc(1);
+            self.finished_ids += 1;
+        }
+    }
+}
+
 impl Drop for TreeStreamerOnce {
     fn drop(&mut self) {
         drop(self.queue_in.take());
@@ -773,18 +785,29 @@ impl Iterator for TreeStreamerOnce {
             return None;
         }
 
-        let (path, tree, count) = match self.queue_out.recv() {
-            Ok(Ok(res)) => res,
+        let (path, count, tree) = match self.queue_out.recv() {
+            Ok(res) => res,
             Err(err) => {
-                return Some(Err(RusticError::with_source(
+                let err = RusticError::with_source(
                     ErrorKind::Internal,
                     "Failed to receive tree from crossbeam channel.",
                     err,
                 )
                 .attach_context("finished_ids", self.finished_ids.to_string())
-                .ask_report()));
+                .ask_report();
+                // no loader is left to answer: the stream ends after this error
+                self.finished_ids = self.counter.len();
+                return Some(Err(err));
             }
-            Ok(Err(err)) => return Some(Err(err)),
+        };
+        let tree = match tree {
+            Ok(tree) => tree,
+            Err(err) => {
+                // A tree that fails to load is returned as an error, and the stream goes on
+                // with every other tree; its subtrees are not visited.
+                self.finish_tree(count);
+                return Some(Err(err));
+            }
         };
 
         for node in &tree.nodes {
@@ -794,6 +817,8 @@ impl Iterator for TreeStreamerOnce {
                 match self.add_pending(path.clone(), id, count) {
                     Ok(_) => {}
                     Err(err) => {
+                        // the loaders are gone: the stream ends after this error
+                        self.finished_ids = self.counter.len();
                         return Some(Err(err).map_err(|err| {
                             RusticError::with_source(
                                 ErrorKind::Internal,
@@ -810,12 +835,7 @@ impl Iterator for TreeStreamerOnce {
             }
         }
 
-        self.counter[count] -= 1;
-
-        if self.counter[count] == 0 {
-            self.p.inc(1);
-            self.finished_ids += 1;
-        }
+        self.finish_tree(count);
 
         Some(Ok((path, tree)))
     }
@@ -1033,5 +1053,18 @@ mod tests {
         let streamer = TreeStreamerOnce::new(&be, &index, ids, Progress::hidden()).unwrap();
         drop(streamer);
         assert_eq!(live.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn trees_that_fail_to_load_are_errors_and_the_stream_ends() {
+        let live = Arc::new(AtomicUsize::new(0));
+        let be = DecryptBackend::new(Arc::new(MockBackend::new()), Key::new());
+        // the index holds no tree, so every tree fails to load
+        let ids = (0..8).map(|_| TreeId::from(Id::random())).collect();
+        let streamer =
+            TreeStreamerOnce::new(&be, &CountedIndex::new(&live), ids, Progress::hidden()).unwrap();
+        let items: Vec<_> = streamer.collect();
+        assert_eq!(items.len(), 8);
+        assert!(items.iter().all(Result::is_err));
     }
 }
