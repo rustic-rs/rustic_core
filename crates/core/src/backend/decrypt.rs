@@ -710,6 +710,10 @@ impl<C: CryptoKey> ReadBackend for DecryptBackend<C> {
         // Delegate to the underlying backend
         self.be.needs_warm_up()
     }
+
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        self.be.forget_cached(tpe, id)
+    }
 }
 
 impl<C: CryptoKey> WriteBackend for DecryptBackend<C> {

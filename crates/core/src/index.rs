@@ -1,6 +1,7 @@
 use std::{sync::Arc, thread::sleep, time::Duration};
 
 use bytes::Bytes;
+use log::warn;
 
 use crate::{
     backend::{FileType, decrypt::DecryptReadBackend},
@@ -56,15 +57,32 @@ impl IndexEntry {
     /// * If the blob could not be read or decrypted.
     /// * If the blob's content does not hash to `id`.
     pub fn read_data<B: DecryptReadBackend>(&self, be: &B, id: &BlobId) -> RusticResult<Bytes> {
-        let data = be.read_encrypted_partial(
-            FileType::Pack,
-            &self.pack,
-            self.blob_type.is_cacheable(),
-            self.location,
-        )?;
-        id.verify(&data)?;
-
-        Ok(data)
+        let cacheable = self.blob_type.is_cacheable();
+        let read = || -> RusticResult<Bytes> {
+            let data =
+                be.read_encrypted_partial(FileType::Pack, &self.pack, cacheable, self.location)?;
+            id.verify(&data)?;
+            Ok(data)
+        };
+        match read() {
+            // A blob that arrives damaged from a cached pack may be the cached copy's
+            // damage: the copy is dropped and the blob read from the backend once, as
+            // restic's `LoadBlob` forgets a cached pack and reads again.
+            // A read the backend failed is not repeated, as the cache had no part in it.
+            Err(err)
+                if cacheable
+                    && err.is_damaged_blob()
+                    && be.forget_cached(FileType::Pack, &self.pack) =>
+            {
+                warn!(
+                    "reading a blob from cached pack {} failed, reading it from the backend: {}",
+                    self.pack,
+                    err.display_log()
+                );
+                read()
+            }
+            result => result,
+        }
     }
 
     /// Get the length of the data described by the [`IndexEntry`]
@@ -308,7 +326,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, decrypt::DecryptBackend},
+        backend::{
+            MockBackend,
+            cache::{Cache, CachedBackend},
+            decrypt::DecryptBackend,
+        },
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         id::Id,
     };
@@ -349,6 +371,33 @@ mod tests {
             .read_data(&be, &BlobId::from(hash(b"tree")))
             .unwrap_err();
         assert!(err.is_code("C004"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_the_backend_failed_is_not_repeated_past_the_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        let mut back = MockBackend::new();
+        let _ = back
+            .expect_read_full()
+            .times(1)
+            .returning(|_, _| Err(RusticError::new(ErrorKind::Backend, "missing")));
+        let back = CachedBackend::new_cache(Arc::new(back), cache);
+        let be = DecryptBackend::new(Arc::new(back), Key::new());
+        let entry = IndexEntry {
+            blob_type: BlobType::Tree,
+            pack: PackId::from(Id::default()),
+            location: BlobLocation {
+                offset: 0,
+                length: 40,
+                uncompressed_length: None,
+            },
+        };
+        let err = entry
+            .read_data(&be, &BlobId::from(hash(b"tree")))
+            .unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
         Ok(())
     }
 }

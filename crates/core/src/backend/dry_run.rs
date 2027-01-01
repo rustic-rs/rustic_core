@@ -115,6 +115,10 @@ impl<BE: DecryptFullBackend> ReadBackend for DryRunBackend<BE> {
         // Delegate to the underlying backend
         self.be.needs_warm_up()
     }
+
+    fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
+        self.be.forget_cached(tpe, id)
+    }
 }
 
 impl<BE: DecryptFullBackend> DecryptWriteBackend for DryRunBackend<BE> {

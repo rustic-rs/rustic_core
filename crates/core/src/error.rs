@@ -356,6 +356,11 @@ impl RusticError {
         self.error_code.as_ref().is_some_and(|c| c.as_str() == code)
     }
 
+    /// Checks if the error says that a blob was read whole, but arrived damaged
+    pub(crate) fn is_damaged_blob(&self) -> bool {
+        self.is_code("C004") || matches!(self.kind, ErrorKind::Cryptography)
+    }
+
     /// Checks if the error is due to an incorrect password
     pub fn is_incorrect_password(&self) -> bool {
         self.is_code("C002")
