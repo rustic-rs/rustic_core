@@ -27,9 +27,9 @@ jobs:
   style:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: dprint/check@2f1cf31537886c3bfb05591c031f7744e48ba8a1 # v2.2
+      - uses: dprint/check@55ff67cb6b7a470bc648d6f898a8ab820d1bff05 # v2.8
 
   result:
     name: Result (Style)
