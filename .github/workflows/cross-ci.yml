@@ -73,9 +73,9 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Run Cross-CI action
-        uses: rustic-rs/cross-ci-action@main
+        uses: rustic-rs/cross-ci-action@4242f851030eb59ca9b03ad8ab030d90aa9731e2 # main
         with:
           toolchain: ${{ matrix.rust }}
           target: ${{ matrix.job.target }}
