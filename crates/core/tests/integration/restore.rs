@@ -271,3 +271,70 @@ fn test_restore_writes_the_content_of_a_size_0_node_over_an_empty_file(
     );
     Ok(())
 }
+
+/// A file and a folder whose stored mode denies their owner writing come back with their
+/// extended attributes, and so does a writable one the destination holds read-only.
+#[cfg(target_os = "macos")]
+#[rstest]
+fn test_restore_sets_extended_attributes_of_read_only_entries(
+    set_up_repo: Result<RepoOpen>,
+) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    const NAME: &str = "user.rustic-test";
+    let entries = [
+        ("file", 0o400),
+        ("dir", 0o500),
+        ("dir/inner", 0o444),
+        ("writable", 0o644),
+        ("writable_dir", 0o755),
+    ];
+    let set_mode =
+        |path: PathBuf, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    // a folder its owner may not write cannot be removed with its contents
+    let open = |dir: &std::path::Path| set_mode(dir.join("dir"), 0o700);
+
+    let src = tempdir()?;
+    fs::create_dir(src.path().join("dir"))?;
+    fs::create_dir(src.path().join("writable_dir"))?;
+    for name in ["file", "dir/inner", "writable"] {
+        fs::write(src.path().join(name), name)?;
+    }
+    for (name, mode) in entries {
+        xattr::set(src.path().join(name), NAME, b"stored")?;
+        set_mode(src.path().join(name), mode)?;
+    }
+    let repo = set_up_repo?.to_indexed_ids()?;
+    let opts = BackupOptions::default().as_path(PathBuf::from("test"));
+    let paths = PathList::from_iter(Some(src.path().to_path_buf()));
+    _ = repo.backup(&opts, &paths, SnapshotFile::default())?;
+    let repo = repo.to_indexed()?;
+
+    let dir = tempdir()?;
+    let check = |case: &str| -> Result<()> {
+        for (name, mode) in entries {
+            let (stored, path) = (src.path().join(name), dir.path().join(name));
+            let (stored, found) = (fs::metadata(stored)?, fs::metadata(&path)?);
+            assert_eq!(
+                xattr::get(&path, NAME)?.as_deref(),
+                Some(&b"stored"[..]),
+                "{case}: {name}"
+            );
+            assert_eq!(found.permissions().mode() & 0o7777, mode, "{case}: {name}");
+            assert_eq!(found.modified()?, stored.modified()?, "{case}: {name}");
+        }
+        Ok(())
+    };
+    let created = restore_into(&repo, "latest:test", dir.path()).and_then(|()| check("created"));
+
+    for name in ["writable", "writable_dir"] {
+        xattr::set(dir.path().join(name), NAME, b"changed")?;
+        set_mode(dir.path().join(name), 0o500)?;
+    }
+    let changed = restore_into(&repo, "latest:test", dir.path()).and_then(|()| check("read-only"));
+
+    open(src.path())?;
+    open(dir.path())?;
+    created?;
+    changed
+}
