@@ -197,8 +197,9 @@ pub trait ReadBackend: Send + Sync + 'static {
     }
 
     /// Forgets a cached copy of the given file, so the next read takes it
-    /// from the repository, and says whether there was one. A backend
-    /// without a cache has none.
+    /// from the repository, and says whether it does: a backend with a cache
+    /// says so also where another reader forgot the copy first. A backend
+    /// without a cache has none to forget.
     ///
     /// # Arguments
     ///

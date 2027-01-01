@@ -65,10 +65,15 @@ impl IndexEntry {
             Ok(data)
         };
         match read() {
-            // A blob that fails to read from a cached pack may be the cached copy's
+            // A blob that arrives damaged from a cached pack may be the cached copy's
             // damage: the copy is dropped and the blob read from the backend once, as
             // restic's `LoadBlob` forgets a cached pack and reads again.
-            Err(err) if cacheable && be.forget_cached(FileType::Pack, &self.pack) => {
+            // A read the backend failed is not repeated, as the cache had no part in it.
+            Err(err)
+                if cacheable
+                    && err.is_damaged_blob()
+                    && be.forget_cached(FileType::Pack, &self.pack) =>
+            {
                 warn!(
                     "reading a blob from cached pack {} failed, reading it from the backend: {}",
                     self.pack,
@@ -321,7 +326,11 @@ mod tests {
 
     use super::*;
     use crate::{
-        backend::{MockBackend, decrypt::DecryptBackend},
+        backend::{
+            MockBackend,
+            cache::{Cache, CachedBackend},
+            decrypt::DecryptBackend,
+        },
         crypto::{CryptoKey, aespoly1305::Key, hasher::hash},
         id::Id,
     };
@@ -362,6 +371,33 @@ mod tests {
             .read_data(&be, &BlobId::from(hash(b"tree")))
             .unwrap_err();
         assert!(err.is_code("C004"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_read_the_backend_failed_is_not_repeated_past_the_cache() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        let mut back = MockBackend::new();
+        let _ = back
+            .expect_read_full()
+            .times(1)
+            .returning(|_, _| Err(RusticError::new(ErrorKind::Backend, "missing")));
+        let back = CachedBackend::new_cache(Arc::new(back), cache);
+        let be = DecryptBackend::new(Arc::new(back), Key::new());
+        let entry = IndexEntry {
+            blob_type: BlobType::Tree,
+            pack: PackId::from(Id::default()),
+            location: BlobLocation {
+                offset: 0,
+                length: 40,
+                uncompressed_length: None,
+            },
+        };
+        let err = entry
+            .read_data(&be, &BlobId::from(hash(b"tree")))
+            .unwrap_err();
+        assert!(err.to_string().contains("missing"), "{err}");
         Ok(())
     }
 }

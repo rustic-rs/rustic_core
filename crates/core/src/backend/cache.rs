@@ -210,11 +210,13 @@ impl ReadBackend for CachedBackend {
     }
 
     /// Removes the cached copy of the given file, so the next read takes it
-    /// from the backend and caches it again, and says whether there was one.
+    /// from the backend and caches it again. A copy already gone counts as
+    /// forgotten, as another reader of it may have been first. Returns `false`
+    /// if the copy could not be removed.
     fn forget_cached(&self, tpe: FileType, id: &Id) -> bool {
         let _guard = self.lock_pool.blocking_lock(*id);
         if !self.cache.path(tpe, id).exists() {
-            return false;
+            return true;
         }
         match self.cache.remove(tpe, id) {
             Ok(()) => true,
@@ -766,6 +768,35 @@ mod tests {
             .map(|entry| entry.map(|entry| entry.file_name()))
             .collect::<Result<_, _>>()?;
         assert_eq!(leftovers, [id.to_hex().as_str()]);
+        Ok(())
+    }
+
+    /// Two readers read a damaged cached pack before either forgets it. Both are told to read
+    /// again, and the next read takes the pack from the backend and caches it.
+    #[test]
+    fn a_cached_copy_another_reader_forgot_counts_as_forgotten() -> RusticResult<()> {
+        use crate::{backend::MockBackend, crypto::hasher::hash};
+
+        let (tpe, id, sound) = (FileType::Pack, hash(b"sound"), Bytes::from_static(b"sound"));
+        let temp = tempdir().unwrap();
+        let cache = Cache::new(Id::random().into(), Some(temp.path().to_path_buf()))?;
+        let damaged = Bytes::from_static(b"wrong");
+        cache.write_bytes(tpe, &id, &damaged.clone().into())?;
+        let mut back = MockBackend::new();
+        let content = sound.clone();
+        _ = back
+            .expect_read_full()
+            .times(1)
+            .returning(move |_, _| Ok(content.clone()));
+        let be = CachedBackend::new_cache(Arc::new(back), cache.clone());
+
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, damaged);
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, damaged);
+        assert!(be.forget_cached(tpe, &id));
+        assert!(be.forget_cached(tpe, &id), "the copy is already gone");
+
+        assert_eq!(be.read_partial(tpe, &id, true, 0, 5)?, sound);
+        assert_eq!(cache.read_full(tpe, &id)?, Some(sound));
         Ok(())
     }
 }
