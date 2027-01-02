@@ -126,6 +126,8 @@ pub struct RestBackend {
     /// `301`, `302` or `303` is followed with a `GET`, whose answer, such as a sign-in page's,
     /// would read as the write's success though nothing was stored.
     write_client: Client,
+    /// Check the stored size after uploading a pack.
+    verify_upload: bool,
     /// The ``BackoffBuilder`` we use
     backoff: ExponentialBuilder,
 }
@@ -177,11 +179,13 @@ impl RestBackend {
     /// # Arguments
     ///
     /// * `url` - The url to create the [`RestBackend`] from.
+    /// * `options` - Set `verify-upload=true` to check each uploaded pack's size
+    ///   with a HEAD request. Defaults to `false`.
     ///
     /// # Errors
     ///
     /// * If the url could not be parsed.
-    /// * If the client could not be built.
+    /// * If the client could not be built or an option value is invalid.
     pub fn new(url: impl AsRef<str>, options: BTreeMap<String, String>) -> RusticResult<Self> {
         let url = url.as_ref().to_string();
 
@@ -212,6 +216,7 @@ impl RestBackend {
             .with_max_delay(Duration::MAX) // no maximum elapsed time; we count number of retries
             .with_max_times(constants::DEFAULT_RETRY);
 
+        let mut verify_upload = false;
         for (option, value) in options {
             if option == "retry" {
                 let max_retries = match value.as_str() {
@@ -228,6 +233,15 @@ impl RestBackend {
                     })?,
                 };
                 backoff = backoff.with_max_times(max_retries);
+            } else if option == "verify-upload" {
+                verify_upload = value.parse().map_err(|err| {
+                    RusticError::with_source(
+                        ErrorKind::InvalidInput,
+                        "Expected true or false for verify-upload, got `{value}`.",
+                        err,
+                    )
+                    .attach_context("value", value)
+                })?;
             }
         }
 
@@ -235,8 +249,51 @@ impl RestBackend {
             url,
             client,
             write_client,
+            verify_upload,
             backoff,
         })
+    }
+
+    /// Check the stored size without repeating the upload on a HEAD failure.
+    fn verify_pack_size(&self, url: &Url, id: &Id, expected: usize) -> RusticResult<()> {
+        let response = self
+            .retry_notify(|| {
+                runtime().block_on(async {
+                    successful(self.write_client.head(url.clone()).send().await?)
+                })
+            })
+            .map_err(|err| {
+                RusticError::new(
+                    ErrorKind::Backend,
+                    "Could not verify pack {id} (expected {expected} bytes): {error}",
+                )
+                .attach_context("id", id.to_hex().to_string())
+                .attach_context("expected", expected.to_string())
+                .attach_context("error", err.to_string())
+            })?;
+
+        let observed = response
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .filter(|value| value.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|value| value.parse::<u64>().ok());
+        if observed != Some(expected as u64) {
+            return Err(RusticError::new(
+                ErrorKind::Backend,
+                "Pack {id}: expected {expected} bytes, observed {observed}.",
+            )
+            .attach_context("id", id.to_hex().to_string())
+            .attach_context("expected", expected.to_string())
+            .attach_context(
+                "observed",
+                observed.map_or_else(
+                    || "no valid Content-Length".to_string(),
+                    |size| format!("{size} bytes"),
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the url for a given type and id.
@@ -529,7 +586,11 @@ impl WriteBackend for RestBackend {
                 Ok(())
             })
         })
-        .map_err(construct_backoff_error)
+        .map_err(construct_backoff_error)?;
+        if self.verify_upload && tpe == FileType::Pack {
+            self.verify_pack_size(&url, id, length)?;
+        }
+        Ok(())
     }
 
     /// Removes the given file.
@@ -624,6 +685,12 @@ mod tests {
     /// Serves every connection with the answer `answer` gives a request's method, and sends
     /// each request's line, as `METHOD /path`, to the returned channel.
     fn serve(answer: fn(&str) -> &'static str) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
+        serve_with_length(move |method| (answer(method), 0))
+    }
+
+    fn serve_with_length(
+        mut answer: impl FnMut(&str) -> (&'static str, usize) + Send + 'static,
+    ) -> (std::net::SocketAddr, mpsc::Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (requests, received) = mpsc::channel();
@@ -649,14 +716,77 @@ mod tests {
                 let mut parts = request_line.split_whitespace();
                 let (method, path) = (parts.next().unwrap(), parts.next().unwrap());
                 requests.send(format!("{method} {path}")).unwrap();
+                let (status, size) = answer(method);
                 let response = format!(
-                    "HTTP/1.1 {}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                    answer(method)
+                    "HTTP/1.1 {status}\r\ncontent-length: {size}\r\nconnection: close\r\n\r\n"
                 );
                 stream.write_all(response.as_bytes()).unwrap();
             }
         });
         (addr, received)
+    }
+
+    #[test]
+    fn verification_detects_a_truncated_pack_after_upload_retry() {
+        let mut first = true;
+        let (addr, received) = serve_with_length(move |method| match method {
+            "POST" if std::mem::take(&mut first) => ("500 Internal Server Error", 0),
+            "POST" => ("200 OK", 0),
+            "HEAD" => ("200 OK", 512),
+            _ => ("405 Method Not Allowed", 0),
+        });
+        let options = BTreeMap::from([
+            ("verify-upload".to_string(), "true".to_string()),
+            ("retry".to_string(), "1".to_string()),
+        ]);
+        let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+        let id = Id::default();
+        let message = backend
+            .write_bytes(FileType::Pack, &id, false, vec![1; 1024].into())
+            .expect_err("the acknowledged pack was truncated")
+            .to_string();
+        assert!(
+            message.contains("expected 1024 bytes, observed 512 bytes"),
+            "{message}"
+        );
+        assert!(message.contains(id.to_hex().as_str()), "{message}");
+        let path = format!("/data/{}", id.to_hex().as_str());
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [
+                format!("POST {path}"),
+                format!("POST {path}"),
+                format!("HEAD {path}")
+            ]
+        );
+    }
+
+    #[test]
+    fn verification_checks_pack_presence_and_is_opt_in() {
+        for (enabled, missing) in [(true, false), (true, true), (false, true)] {
+            let (addr, received) = serve_with_length(move |method| match method {
+                "HEAD" if missing => ("404 Not Found", 0),
+                "HEAD" => ("200 OK", 1024),
+                _ => ("200 OK", 0),
+            });
+            let mut options = BTreeMap::new();
+            if enabled {
+                _ = options.insert("verify-upload".to_string(), "true".to_string());
+            }
+            let backend = RestBackend::new(format!("http://{addr}/"), options).unwrap();
+            let result =
+                backend.write_bytes(FileType::Pack, &Id::default(), false, vec![1; 1024].into());
+            if enabled && missing {
+                let message = result.unwrap_err().to_string();
+                assert!(
+                    message.contains("404") && message.contains("expected 1024 bytes"),
+                    "{message}"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(received.try_iter().count(), 1 + usize::from(enabled));
+        }
     }
 
     #[test]
